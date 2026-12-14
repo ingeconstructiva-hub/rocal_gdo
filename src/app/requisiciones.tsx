@@ -182,6 +182,9 @@ export default function RequisicionesScreen() {
    * cerrar: esta pantalla todavía no sube nada. */
   const [renglones, setRenglones] = useState<Renglon[]>([]);
   const [agregando, setAgregando] = useState(false);
+  /* Cuál renglón se está editando. null = ninguno, y entonces el formulario
+   * de abajo sirve para agregar uno nuevo. */
+  const [editando, setEditando] = useState<number | null>(null);
   const [desc, setDesc] = useState('');
   const [cant, setCant] = useState('');
   const [uni, setUni] = useState('pza');
@@ -194,7 +197,7 @@ export default function RequisicionesScreen() {
       : CATALOGO.filter(
           (c) =>
             plano(c.descripcion).includes(plano(desc.trim())) &&
-            !renglones.some((r) => r.descripcion === c.descripcion)
+            !renglones.some((r, i) => r.descripcion === c.descripcion && i !== editando)
         ).slice(0, 4);
 
   const limpiarRenglon = () => {
@@ -202,6 +205,33 @@ export default function RequisicionesScreen() {
     setCant('');
     setUni('pza');
     setAgregando(false);
+    setEditando(null);
+  };
+
+  /* Se abre con lo que ya tenía escrito, que es lo que uno espera al tocarlo:
+   * casi siempre se entra nada más a cambiar la cantidad. */
+  const empezarEdicion = (i: number) => {
+    const r = renglones[i];
+    setDesc(r.descripcion);
+    setCant(String(r.cantidad));
+    setUni(r.unidad);
+    setAgregando(false);
+    setEditando(i);
+  };
+
+  const guardarEdicion = () => {
+    const descripcion = desc.trim();
+    const cantidad = Number(cant);
+    if (!descripcion || !Number.isFinite(cantidad) || cantidad <= 0) {
+      Aviso.alert('Falta algo', 'Escribe qué material es y cuánto se necesita.');
+      return;
+    }
+    setRenglones((previos) =>
+      previos.map((r, n) =>
+        n === editando ? { ...r, descripcion, cantidad, unidad: uni.trim() || 'pza' } : r
+      )
+    );
+    limpiarRenglon();
   };
 
   const agregarRenglon = () => {
@@ -262,6 +292,68 @@ export default function RequisicionesScreen() {
 
   const faltantes = (l: Lista) =>
     l.renglones.filter((r) => (r.recibido ?? 0) < r.cantidad).length;
+
+  /* El mismo formulario sirve para agregar y para editar: lo único que cambia
+   * es el botón y a dónde va lo escrito. */
+  const formularioRenglon = (textoBoton: string, alGuardar: () => void) => (
+    <View style={estilos.cajaRenglon}>
+    <TextInput
+      style={estilos.campo}
+      placeholder="Qué material, con medidas"
+      placeholderTextColor="#94A3B8"
+      value={desc}
+      onChangeText={setDesc}
+      autoFocus
+      multiline
+    />
+
+    {/* Lo ya pedido en la obra. Al elegir uno se llena también la
+        unidad, que es donde más se equivoca uno con prisa. */}
+    {sugerencias.map((s) => (
+      <TouchableOpacity
+        key={s.descripcion}
+        style={estilos.sugerencia}
+        onPress={() => {
+          setDesc(s.descripcion);
+          setUni(s.unidad);
+        }}
+      >
+        <Feather name="corner-down-left" size={13} color="#2563EB" />
+        <Text style={estilos.sugerenciaTexto} numberOfLines={2}>
+          {s.descripcion}
+        </Text>
+        <Text style={estilos.sugerenciaUnidad}>{s.unidad}</Text>
+      </TouchableOpacity>
+    ))}
+
+    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+      <TextInput
+        style={[estilos.campo, { flex: 1 }]}
+        placeholder="Cantidad"
+        placeholderTextColor="#94A3B8"
+        keyboardType="numeric"
+        value={cant}
+        onChangeText={setCant}
+      />
+      <TextInput
+        style={[estilos.campo, { width: 90 }]}
+        placeholder="pza"
+        placeholderTextColor="#94A3B8"
+        value={uni}
+        onChangeText={setUni}
+      />
+    </View>
+
+    <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+      <TouchableOpacity style={[estilos.accionChica, { flex: 1 }]} onPress={alGuardar}>
+        <Text style={estilos.accionChicaTexto}>{textoBoton}</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={estilos.cancelarChico} onPress={limpiarRenglon}>
+        <Text style={estilos.cancelarChicoTexto}>Cancelar</Text>
+      </TouchableOpacity>
+    </View>
+  </View>
+  );
 
   return (
     <View style={estilos.contenedor}>
@@ -487,82 +579,39 @@ export default function RequisicionesScreen() {
                 Renglones{renglones.length > 0 ? ` (${renglones.length})` : ''}
               </Text>
 
-              {renglones.map((r, i) => (
-                <View key={r.descripcion + i} style={estilos.renglonNuevo}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={estilos.renglonNuevoTexto}>{r.descripcion}</Text>
-                    <Text style={estilos.renglonNuevoCantidad}>
-                      {r.cantidad} {r.unidad}
-                    </Text>
-                  </View>
-                  <TouchableOpacity
-                    onPress={() => setRenglones((previos) => previos.filter((_, n) => n !== i))}
-                    style={estilos.quitarRenglon}
-                    accessibilityLabel={`Quitar ${r.descripcion}`}
-                  >
-                    <Feather name="trash-2" size={15} color="#EF4444" />
-                  </TouchableOpacity>
-                </View>
-              ))}
-
-              {agregando ? (
-                <View style={estilos.cajaRenglon}>
-                  <TextInput
-                    style={estilos.campo}
-                    placeholder="Qué material, con medidas"
-                    placeholderTextColor="#94A3B8"
-                    value={desc}
-                    onChangeText={setDesc}
-                    autoFocus
-                    multiline
-                  />
-
-                  {/* Lo ya pedido en la obra. Al elegir uno se llena también la
-                      unidad, que es donde más se equivoca uno con prisa. */}
-                  {sugerencias.map((s) => (
+              {renglones.map((r, i) =>
+                editando === i ? (
+                  <View key={r.descripcion + i}>{formularioRenglon('Guardar', guardarEdicion)}</View>
+                ) : (
+                  <View key={r.descripcion + i} style={estilos.renglonNuevo}>
+                    {/* Tocarlo lo abre: casi siempre se entra a cambiar la cantidad. */}
                     <TouchableOpacity
-                      key={s.descripcion}
-                      style={estilos.sugerencia}
-                      onPress={() => {
-                        setDesc(s.descripcion);
-                        setUni(s.unidad);
-                      }}
+                      style={{ flex: 1 }}
+                      onPress={() => empezarEdicion(i)}
+                      accessibilityLabel={`Editar ${r.descripcion}`}
                     >
-                      <Feather name="corner-down-left" size={13} color="#2563EB" />
-                      <Text style={estilos.sugerenciaTexto} numberOfLines={2}>
-                        {s.descripcion}
+                      <Text style={estilos.renglonNuevoTexto}>{r.descripcion}</Text>
+                      <Text style={estilos.renglonNuevoCantidad}>
+                        {r.cantidad} {r.unidad}
                       </Text>
-                      <Text style={estilos.sugerenciaUnidad}>{s.unidad}</Text>
                     </TouchableOpacity>
-                  ))}
-
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                    <TextInput
-                      style={[estilos.campo, { flex: 1 }]}
-                      placeholder="Cantidad"
-                      placeholderTextColor="#94A3B8"
-                      keyboardType="numeric"
-                      value={cant}
-                      onChangeText={setCant}
-                    />
-                    <TextInput
-                      style={[estilos.campo, { width: 90 }]}
-                      placeholder="pza"
-                      placeholderTextColor="#94A3B8"
-                      value={uni}
-                      onChangeText={setUni}
-                    />
-                  </View>
-
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-                    <TouchableOpacity style={[estilos.accionChica, { flex: 1 }]} onPress={agregarRenglon}>
-                      <Text style={estilos.accionChicaTexto}>Agregar</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity style={estilos.cancelarChico} onPress={limpiarRenglon}>
-                      <Text style={estilos.cancelarChicoTexto}>Cancelar</Text>
+                    <TouchableOpacity
+                      onPress={() => setRenglones((previos) => previos.filter((_, n) => n !== i))}
+                      style={estilos.quitarRenglon}
+                      accessibilityLabel={`Quitar ${r.descripcion}`}
+                    >
+                      <Feather name="trash-2" size={15} color="#EF4444" />
                     </TouchableOpacity>
                   </View>
-                </View>
+                )
+              )}
+
+              {renglones.length > 0 && editando === null ? (
+                <Text style={estilos.pista}>Toca un renglón para cambiar su cantidad.</Text>
+              ) : null}
+
+              {agregando && editando === null ? (
+                formularioRenglon('Agregar', agregarRenglon)
               ) : (
                 <TouchableOpacity style={estilos.agregarRenglon} onPress={() => setAgregando(true)}>
                   <Feather name="plus" size={15} color="#2563EB" />
