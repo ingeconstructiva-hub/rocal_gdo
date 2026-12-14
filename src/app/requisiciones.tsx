@@ -61,6 +61,8 @@ const ESTADOS = {
 type Estado = keyof typeof ESTADOS;
 
 type Renglon = {
+  /** El de la base. Vacío en los renglones que todavía no se guardan. */
+  id?: string;
   descripcion: string;
   cantidad: number;
   unidad: string;
@@ -111,6 +113,11 @@ export default function RequisicionesScreen() {
   const [nueva, setNueva] = useState(false);
   /* Cuál requisición se está editando. null = se está levantando una nueva. */
   const [editandoLista, setEditandoLista] = useState<Lista | null>(null);
+
+  /* La entrega que se está registrando, y cuánto llegó de cada renglón. Se
+   * teclea como texto para poder dejarlo vacío mientras se cuenta. */
+  const [recibiendo, setRecibiendo] = useState<Lista | null>(null);
+  const [llegaron, setLlegaron] = useState<Record<number, string>>({});
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
@@ -193,6 +200,7 @@ export default function RequisicionesScreen() {
         for (const r of renglonesBd || []) {
           porLista[r.requisicion_id] = porLista[r.requisicion_id] || [];
           porLista[r.requisicion_id].push({
+            id: r.id,
             descripcion: r.descripcion,
             cantidad: Number(r.cantidad),
             unidad: r.unidad,
@@ -307,11 +315,93 @@ export default function RequisicionesScreen() {
     ]);
   };
 
-  const deMuestra = () =>
+  const esOficina = profile?.role === 'admin' || profile?.role === 'oficina';
+
+  /* Oficina avisa que el material ya va en camino. Es lo que hoy se dice por
+   * WhatsApp y nadie vuelve a encontrar: aquí queda en la lista, y el
+   * residente lo ve sin preguntar. */
+  const marcarEnCamino = (l: Lista) =>
     Aviso.alert(
-      'Vista de muestra',
-      'Esta pantalla todavía no guarda nada. Es el boceto del módulo para verlo en el teléfono y decidir qué cambia antes de programarlo.'
+      'Marcar como enviada',
+      `Se avisa que el material de ${l.lista} ya va en camino a la obra.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Ya se mandó',
+          onPress: async () => {
+            const { error } = await supabase
+              .from('requisiciones')
+              .update({ estado: 'camino' })
+              .eq('id', l.id);
+
+            if (error) {
+              Aviso.alert('No se pudo', mensajeDeError(error, 'marcar la requisición'));
+              return;
+            }
+            setAbierta(null);
+            await cargar();
+          },
+        },
+      ]
     );
+
+  /* Se abre con lo que falta ya escrito: casi siempre llega todo lo que se
+   * debe, y así es un toque en vez de teclear renglón por renglón. */
+  const abrirRecibir = (l: Lista) => {
+    const inicial: Record<number, string> = {};
+    l.renglones.forEach((r, i) => {
+      const falta = r.cantidad - (r.recibido ?? 0);
+      inicial[i] = falta > 0 ? String(falta) : '0';
+    });
+    setLlegaron(inicial);
+    setAbierta(null);
+    setRecibiendo(l);
+  };
+
+  const guardarRecibido = async () => {
+    if (!recibiendo) return;
+
+    setGuardando(true);
+    try {
+      /* Lo que llegó se suma a lo que ya había: una entrega parcial no borra
+       * la anterior. Y no se deja pasar de lo pedido, que sería un error de
+       * dedo imposible de distinguir después. */
+      const actualizados = recibiendo.renglones.map((r, i) => {
+        const suma = Number(llegaron[i] || 0);
+        const valido = Number.isFinite(suma) && suma > 0 ? suma : 0;
+        const total = Math.min(r.cantidad, (r.recibido ?? 0) + valido);
+        return { ...r, recibido: total };
+      });
+
+      for (const r of actualizados) {
+        if (!r.id) continue;
+        const { error } = await supabase
+          .from('requisicion_renglones')
+          .update({ recibido: r.recibido })
+          .eq('id', r.id);
+        if (error) throw error;
+      }
+
+      const completa = actualizados.every((r) => (r.recibido ?? 0) >= r.cantidad);
+      const { error: errorEstado } = await supabase
+        .from('requisiciones')
+        .update({ estado: completa ? 'cerrada' : 'medias' })
+        .eq('id', recibiendo.id);
+      if (errorEstado) throw errorEstado;
+
+      setRecibiendo(null);
+      setLlegaron({});
+      await cargar();
+
+      if (completa) {
+        Aviso.alert('Lista completa', 'Llegó todo lo que se pidió. La requisición queda cerrada.');
+      }
+    } catch (e: any) {
+      Aviso.alert('No se pudo guardar', mensajeDeError(e, 'registrar lo que llegó'));
+    } finally {
+      setGuardando(false);
+    }
+  };
 
   /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
    * haber material en camino colgando de esos renglones: cambiarlos ahí
@@ -511,7 +601,7 @@ export default function RequisicionesScreen() {
 
   const visibles = listasObra.filter((l) => {
     if (filtro === 'todas') return true;
-    if (filtro === 'camino') return l.estado === 'cotizada' || l.estado === 'medias';
+    if (filtro === 'camino') return ['cotizada', 'camino', 'medias'].includes(l.estado);
     return l.estado === filtro;
   });
 
@@ -766,18 +856,105 @@ export default function RequisicionesScreen() {
                     <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity style={[estilos.accion, estilos.accionHueca]} onPress={deMuestra}>
-                    <Feather name="tag" size={15} color="#2563EB" />
-                    <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Capturar cotización</Text>
-                  </TouchableOpacity>
+                  {/* Oficina avisa que ya va en camino; en obra se registra
+                      lo que llegó. Son los dos movimientos que hoy se dicen
+                      por WhatsApp y se pierden. */}
+                  {esOficina && abierta.estado !== 'camino' && abierta.estado !== 'cerrada' ? (
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca]}
+                      onPress={() => marcarEnCamino(abierta)}
+                    >
+                      <Feather name="truck" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Ya se mandó</Text>
+                    </TouchableOpacity>
+                  ) : null}
 
-                  <TouchableOpacity style={[estilos.accion, estilos.accionHueca]} onPress={deMuestra}>
-                    <Feather name="package" size={15} color="#2563EB" />
-                    <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Recibir en obra</Text>
-                  </TouchableOpacity>
+                  {abierta.estado !== 'cerrada' ? (
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca]}
+                      onPress={() => abrirRecibir(abierta)}
+                    >
+                      <Feather name="package" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Recibir en obra</Text>
+                    </TouchableOpacity>
+                  ) : null}
 
                   <TouchableOpacity style={estilos.cerrar} onPress={() => setAbierta(null)}>
                     <Text style={estilos.cerrarTexto}>Cerrar</Text>
+                  </TouchableOpacity>
+                </>
+              ) : null}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ---------- Recibir en obra ---------- */}
+      <Modal
+        visible={!!recibiendo}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setRecibiendo(null)}
+      >
+        <View style={estilos.fondo}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setRecibiendo(null)} />
+          <View style={estilos.hoja}>
+            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+              {recibiendo ? (
+                <>
+                  <Text style={estilos.hojaTitulo}>Recibir en obra</Text>
+                  <Text style={estilos.hojaSub}>
+                    {recibiendo.lista} · semana del {recibiendo.semana}
+                  </Text>
+
+                  {recibiendo.renglones.map((r, i) => {
+                    const falta = r.cantidad - (r.recibido ?? 0);
+                    return (
+                      <View key={r.id || i} style={estilos.renglonRecibir}>
+                        <Text style={estilos.renglonTexto}>{r.descripcion}</Text>
+                        <Text style={estilos.renglonFalta}>
+                          {falta > 0
+                            ? `Faltaban ${falta} ${r.unidad}`
+                            : `Completo · ${r.cantidad} ${r.unidad}`}
+                        </Text>
+                        {falta > 0 ? (
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                            <Text style={estilos.renglonLlegaron}>Llegaron</Text>
+                            <TextInput
+                              style={[estilos.campo, { flex: 1, paddingVertical: 8 }]}
+                              keyboardType="numeric"
+                              value={llegaron[i] ?? ''}
+                              onChangeText={(v) => setLlegaron((previos) => ({ ...previos, [i]: v }))}
+                            />
+                            <Text style={estilos.renglonLlegaron}>{r.unidad}</Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+
+                  <Text style={estilos.pista}>
+                    Viene lleno con lo que falta. Si llegó menos, corrige el número; lo que no
+                    llegue queda pendiente para la siguiente entrega.
+                  </Text>
+
+                  <TouchableOpacity
+                    style={[estilos.accion, guardando && { opacity: 0.6 }]}
+                    onPress={guardarRecibido}
+                    disabled={guardando}
+                  >
+                    {guardando ? (
+                      <ActivityIndicator color="#FFF" />
+                    ) : (
+                      <>
+                        <Feather name="check" size={15} color="#FFF" />
+                        <Text style={estilos.accionTexto}>Registrar entrada</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+
+                  <TouchableOpacity style={estilos.cerrar} onPress={() => setRecibiendo(null)}>
+                    <Text style={estilos.cerrarTexto}>Cancelar</Text>
                   </TouchableOpacity>
                 </>
               ) : null}
@@ -1015,6 +1192,16 @@ const estilos = StyleSheet.create({
   renglonTexto: { fontSize: 13.5, color: '#1E293B', lineHeight: 18 },
   renglonRecibido: { fontSize: 11.5, color: '#047857', marginTop: 3, fontWeight: '600' },
   renglonCantidad: { fontSize: 13, fontWeight: '700', color: '#2563EB', minWidth: 58, textAlign: 'right' },
+
+  renglonRecibir: {
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 8,
+  },
+  renglonFalta: { fontSize: 11.5, color: '#64748B', marginTop: 3, fontWeight: '600' },
+  renglonLlegaron: { fontSize: 12.5, color: '#475569', fontWeight: '700' },
 
   cotiza: {
     flexDirection: 'row',
