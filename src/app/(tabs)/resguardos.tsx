@@ -833,7 +833,7 @@ export default function ResguardosScreen() {
                     {/* Como sale el equipo. Van varias: la maquina completa
                         y los golpes que ya traia, que es lo que se reclama
                         cuando regresa. */}
-                        <text style={styles.label}>Fotos del estado del equipo al momento de la entrega</text>
+                        <Text style={styles.label}>Fotos del estado del equipo al momento de la entrega</Text>
                     <View style={{ flexDirection: 'row', gap: 10, marginTop: 8, alignItems: 'center' }}>
                       <TouchableOpacity
                         style={[styles.ineCapturePlaceholder, { flex: 1, height: 55, marginVertical: 0 }]}

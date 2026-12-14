@@ -98,6 +98,15 @@ export default function GastosHubScreen() {
 
   const allOptions = [
     {
+      title: 'Requisición de Materiales',
+      sub: 'Vista de muestra: todavía no guarda nada',
+      type: 'material-community',
+      icon: 'clipboard-list-outline',
+      color: '#0EA5E9',
+      path: '../requisiciones',
+      roles: ['admin', 'residente', 'oficina']
+    },
+    {
       title: 'Control de Destajos',
       sub: 'Materiales, volúmenes y mano de obra',
       type: 'Feather',
