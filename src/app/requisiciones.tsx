@@ -1,22 +1,22 @@
-/* Requisición de materiales: vista de muestra.
+/* Requisición semanal de materiales.
  *
- * Esto NO guarda nada. Es la pantalla del boceto, armada con datos inventados
- * para poder verla en el teléfono y decidir qué cambia antes de programarla
- * de verdad: no toca Supabase, no tiene bandeja de salida y no hay tabla
- * detrás.
- *
- * El letrero de arriba lo dice, y cualquier botón que normalmente guardaría
- * avisa en vez de hacerlo. Es a propósito: una pantalla que se ve terminada
- * invita a capturar en ella, y lo capturado aquí se perdería sin dejar rastro.
- *
- * El formato sale de la requisición semanal que ya mandan los jueves: una
- * lista por obra y por proveedor, con semana, fecha de entrega y renglones de
+ * El formato sale del documento que ya mandan los jueves: una lista por obra
+ * y por proveedor, con su semana, su fecha de entrega y sus renglones de
  * descripción, cantidad y unidad.
+ *
+ * Guarda en dos tablas: la carátula en 'requisiciones' y sus renglones en
+ * 'requisicion_renglones'. Correr sql/requisiciones.sql antes de repartir
+ * esta versión; sin las tablas, levantar una lista truena.
+ *
+ * Lo que todavía no hace: cotizar, registrar la compra y recibir en obra.
+ * Esos botones avisan en vez de fingir. Tampoco tiene bandeja de salida: sin
+ * señal no deja guardar, y lo dice.
  */
 
 import { Feather } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -27,11 +27,26 @@ import {
   View,
 } from 'react-native';
 import { SelectorCategoria } from '../components/SelectorCategoria';
+import { SelectorFecha } from '../components/SelectorFecha';
 import { pedirEmpresa } from '../components/SelectorEmpresa';
+import { SkeletonLista } from '../components/Skeleton';
 import { useProject } from '../context/ProjectContext';
+import { useUser } from '../context/UserContext';
 import { Aviso } from '../lib/aviso';
-import { EMPRESAS } from '../lib/membretes';
+import { mensajeDeError } from '../lib/errores';
+import { exportarReporte } from '../lib/exportar';
 import { regresar } from '../lib/navegar';
+import { inicioDeSemana, rangoSemana } from '../lib/nomina';
+import { supabase } from '../lib/supabase';
+
+/* "2026-12-18" se lee como medianoche UTC y en México se corre al día
+ * anterior, así que la fecha se arma a mano para que diga el día que dice. */
+const comoTexto = (iso: string) => {
+  const partes = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!partes) return iso;
+  return new Date(Number(partes[1]), Number(partes[2]) - 1, Number(partes[3]))
+    .toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' });
+};
 
 /* Los estados por los que pasa una lista. El color es el mismo criterio que
  * en el resto de la app: ámbar lo que espera a alguien, verde lo cerrado. */
@@ -65,90 +80,6 @@ type Lista = {
 
 /* Datos de muestra. Salen de la requisición de Ferretería del 7 al 12 de
  * diciembre, para que se reconozca el papel que ya usan. */
-const MUESTRA: Lista[] = [
-  {
-    id: 'r1',
-    lista: 'Ferretería',
-    semana: '7 al 12 de diciembre de 2026',
-    entrega: '7 de diciembre de 2026',
-    solicitante: 'Arq. Gabriel',
-    estado: 'cotizar',
-    renglones: [
-      { descripcion: 'Registro telefónico de 56 × 56 × 13 cm, en lámina calibre 16 USG', cantidad: 2, unidad: 'pza' },
-      { descripcion: 'Condulet tipo LB de 1"', cantidad: 6, unidad: 'pza' },
-      { descripcion: 'Caja metálica galvanizada para 1"', cantidad: 40, unidad: 'pza' },
-      { descripcion: 'Caja metálica galvanizada de 2"', cantidad: 30, unidad: 'pza' },
-      { descripcion: 'Conector conduit de 1"', cantidad: 30, unidad: 'pza' },
-      { descripcion: 'Conector conduit de 2"', cantidad: 40, unidad: 'pza' },
-      { descripcion: 'Cople conduit de 1"', cantidad: 30, unidad: 'pza' },
-      { descripcion: 'Cople conduit de 2"', cantidad: 60, unidad: 'pza' },
-      { descripcion: 'Centro de carga de 8 ventanas, para empotrar', cantidad: 2, unidad: 'pza' },
-    ],
-  },
-  {
-    id: 'r2',
-    lista: 'Cemento y agregados',
-    semana: '7 al 12 de diciembre de 2026',
-    entrega: '8 de diciembre de 2026',
-    solicitante: 'Arq. Gabriel',
-    estado: 'cotizada',
-    renglones: [
-      { descripcion: 'Cemento gris CPC 30R, bulto de 50 kg', cantidad: 60, unidad: 'bulto' },
-      { descripcion: 'Arena de río cribada', cantidad: 8, unidad: 'm³' },
-      { descripcion: 'Grava de 3/4"', cantidad: 6, unidad: 'm³' },
-    ],
-    cotizaciones: [
-      { proveedor: 'Materiales del Centro', renglones: '3 de 3', total: '$18,240.00', mejor: true },
-      { proveedor: 'Agregados San Pablo', renglones: '3 de 3', total: '$19,015.00' },
-      { proveedor: 'La Bodega', renglones: '2 de 3', total: '$12,870.00' },
-    ],
-  },
-  {
-    id: 'r3',
-    lista: 'Ferretería',
-    semana: '30 de noviembre al 5 de diciembre de 2026',
-    entrega: '1 de diciembre de 2026',
-    solicitante: 'Arq. Gabriel',
-    estado: 'medias',
-    renglones: [
-      { descripcion: 'Caja metálica galvanizada para 1"', cantidad: 40, unidad: 'pza', recibido: 40 },
-      { descripcion: 'Cople conduit de 2"', cantidad: 60, unidad: 'pza', recibido: 36 },
-      { descripcion: 'Abrazadera uña de 2"', cantidad: 50, unidad: 'pza', recibido: 50 },
-    ],
-    cotizaciones: [{ proveedor: 'Ferretería La Central', renglones: '3 de 3', total: '$6,410.00', mejor: true }],
-  },
-  {
-    id: 'r4',
-    lista: 'Eléctrico',
-    semana: '23 al 28 de noviembre de 2026',
-    entrega: '24 de noviembre de 2026',
-    solicitante: 'Ing. Santiago',
-    estado: 'cerrada',
-    renglones: [
-      { descripcion: 'Cable THW calibre 12, rollo de 100 m', cantidad: 4, unidad: 'rollo', recibido: 4 },
-      { descripcion: 'Apagador sencillo', cantidad: 25, unidad: 'pza', recibido: 25 },
-    ],
-    cotizaciones: [{ proveedor: 'Electro Industrial', renglones: '2 de 2', total: '$12,410.00', mejor: true }],
-  },
-];
-
-/* Lo que ya se ha pedido en la obra, para sugerirlo al escribir.
- *
- * Aqui sale de los datos de muestra; en el modulo de verdad saldria de los
- * renglones de esa obra. Es lo que evita volver a teclear "Registro
- * telefonico de 56 x 56 x 13 cm, en lamina calibre 16 USG" cada semana, que
- * es el trabajo que de verdad cuesta en el telefono. */
-const CATALOGO = (() => {
-  const vistos = new Map<string, { descripcion: string; unidad: string }>();
-  for (const l of MUESTRA) {
-    for (const r of l.renglones) {
-      const llave = r.descripcion.toLowerCase();
-      if (!vistos.has(llave)) vistos.set(llave, { descripcion: r.descripcion, unidad: r.unidad });
-    }
-  }
-  return [...vistos.values()];
-})();
-
 /* Sin acentos y en minusculas: quien escribe "electrico" con prisa tiene que
  * encontrar "eléctrico". */
 const plano = (s: string) =>
@@ -168,6 +99,11 @@ const LISTAS_DE_FABRICA = ['Ferretería', 'Cemento y agregados', 'Acero', 'Eléc
 
 export default function RequisicionesScreen() {
   const { activeProject, isOffline } = useProject();
+  const { profile } = useUser();
+
+  const [listasObra, setListasObra] = useState<Lista[]>([]);
+  const [cargando, setCargando] = useState(true);
+  const [guardando, setGuardando] = useState(false);
 
   const [filtro, setFiltro] = useState<string>('todas');
   const [abierta, setAbierta] = useState<Lista | null>(null);
@@ -175,7 +111,7 @@ export default function RequisicionesScreen() {
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
-  const [entrega, setEntrega] = useState('');
+  const [entrega, setEntrega] = useState<Date | null>(null);
   const [observaciones, setObservaciones] = useState('');
 
   /* Los renglones de la lista que se está armando. Viven aquí y se van al
@@ -189,6 +125,20 @@ export default function RequisicionesScreen() {
   const [cant, setCant] = useState('');
   const [uni, setUni] = useState('pza');
 
+  /* Lo ya pedido en la obra, para sugerirlo al escribir. Es lo que evita
+   * volver a teclear "Registro telefónico de 56 × 56 × 13 cm, en lámina
+   * calibre 16 USG" cada semana, que es el trabajo que de verdad cuesta. */
+  const CATALOGO = useMemo(() => {
+    const vistos = new Map<string, { descripcion: string; unidad: string }>();
+    for (const l of listasObra) {
+      for (const r of l.renglones) {
+        const llave = r.descripcion.toLowerCase();
+        if (!vistos.has(llave)) vistos.set(llave, { descripcion: r.descripcion, unidad: r.unidad });
+      }
+    }
+    return [...vistos.values()];
+  }, [listasObra]);
+
   /* Se sugiere mientras escribe, y solo lo que no esté ya en la lista: ofrecer
    * algo que ya agregó es ruido. */
   const sugerencias =
@@ -199,6 +149,76 @@ export default function RequisicionesScreen() {
             plano(c.descripcion).includes(plano(desc.trim())) &&
             !renglones.some((r, i) => r.descripcion === c.descripcion && i !== editando)
         ).slice(0, 4);
+
+  /* Las dos tablas se leen de un golpe: primero las carátulas de la obra y
+   * luego todos sus renglones en una sola consulta, que se reparten en
+   * memoria. Una consulta por lista dejaría la pantalla pidiendo quince
+   * cosas al abrir. */
+  const cargar = useCallback(async () => {
+    const pid = activeProject?.id;
+    if (!pid) {
+      setCargando(false);
+      return;
+    }
+
+    setCargando(true);
+    try {
+      const { data: caratulas, error } = await supabase
+        .from('requisiciones')
+        .select('*')
+        .eq('project_id', pid)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false });
+
+      // Supabase devuelve { error } en vez de lanzarlo: sin revisarlo, la
+      // pantalla se queda vacía como si la obra no tuviera requisiciones.
+      if (error) throw error;
+
+      const ids = (caratulas || []).map((c: any) => c.id);
+      let porLista: Record<string, Renglon[]> = {};
+
+      if (ids.length > 0) {
+        const { data: renglonesBd, error: errorRenglones } = await supabase
+          .from('requisicion_renglones')
+          .select('*')
+          .in('requisicion_id', ids)
+          .eq('is_active', true)
+          .order('numero');
+
+        if (errorRenglones) throw errorRenglones;
+
+        for (const r of renglonesBd || []) {
+          porLista[r.requisicion_id] = porLista[r.requisicion_id] || [];
+          porLista[r.requisicion_id].push({
+            descripcion: r.descripcion,
+            cantidad: Number(r.cantidad),
+            unidad: r.unidad,
+            recibido: Number(r.recibido || 0),
+          });
+        }
+      }
+
+      setListasObra(
+        (caratulas || []).map((c: any) => ({
+          id: c.id,
+          lista: c.lista,
+          semana: c.semana,
+          entrega: c.fecha_entrega || '',
+          solicitante: c.solicitante || '',
+          estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
+          renglones: porLista[c.id] || [],
+        }))
+      );
+    } catch (e: any) {
+      Aviso.alert('No se pudo cargar', mensajeDeError(e, 'cargar las requisiciones'));
+    } finally {
+      setCargando(false);
+    }
+  }, [activeProject]);
+
+  useEffect(() => {
+    cargar();
+  }, [cargar]);
 
   const limpiarRenglon = () => {
     setDesc('');
@@ -265,7 +285,7 @@ export default function RequisicionesScreen() {
   /* Trae los renglones de la última lista de ese mismo tipo. No pisa lo que
    * ya se escribió: solo agrega lo que falta. */
   const copiarSemanaPasada = () => {
-    const anterior = MUESTRA.find((l) => l.lista === listaElegida);
+    const anterior = listasObra.find((l) => l.lista === listaElegida);
     if (!anterior) {
       Aviso.alert('Sin antecedente', `No hay una lista anterior de ${listaElegida} en esta obra.`);
       return;
@@ -289,19 +309,123 @@ export default function RequisicionesScreen() {
       'Esta pantalla todavía no guarda nada. Es el boceto del módulo para verlo en el teléfono y decidir qué cambia antes de programarlo.'
     );
 
+  /* Se guarda la carátula y luego sus renglones.
+   *
+   * Si los renglones fallan después de que la carátula entró, se borra la
+   * carátula: una requisición sin renglones no se puede leer ni corregir, y
+   * dejarla ahí es peor que no haberla guardado.
+   */
+  const guardar = async () => {
+    const pid = activeProject?.id;
+    if (!pid) {
+      Aviso.alert('Sin obra', 'Entra a tu obra antes de levantar una requisición.');
+      return;
+    }
+    if (renglones.length === 0) {
+      Aviso.alert('Lista vacía', 'Agrega al menos un renglón antes de guardarla.');
+      return;
+    }
+    if (isOffline) {
+      Aviso.alert(
+        'Sin conexión',
+        'Esta pantalla todavía no guarda sin señal. Anota la lista y levántala cuando tengas internet.'
+      );
+      return;
+    }
+
+    setGuardando(true);
+    try {
+      const { data: creada, error } = await supabase
+        .from('requisiciones')
+        .insert([
+          {
+            project_id: pid,
+            lista: listaElegida,
+            semana: rangoSemana(inicioDeSemana()),
+            fecha_entrega: entrega ? entrega.toISOString().slice(0, 10) : null,
+            /* El nombre se congela: si mañana esta persona lo corrige en su
+             * perfil, la requisición de hoy debe seguir diciendo lo de hoy. */
+            solicitante: profile?.full_name || profile?.name || null,
+            observaciones: observaciones.trim() || null,
+            estado: 'cotizar',
+            created_by: profile?.id || null,
+            is_active: true,
+          },
+        ])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      const { error: errorRenglones } = await supabase.from('requisicion_renglones').insert(
+        renglones.map((r, i) => ({
+          requisicion_id: creada.id,
+          numero: i + 1,
+          descripcion: r.descripcion,
+          cantidad: r.cantidad,
+          unidad: r.unidad,
+          recibido: 0,
+          is_active: true,
+        }))
+      );
+
+      if (errorRenglones) {
+        await supabase.from('requisiciones').delete().eq('id', creada.id);
+        throw errorRenglones;
+      }
+
+      setNueva(false);
+      setRenglones([]);
+      setEntrega(null);
+      setObservaciones('');
+      limpiarRenglon();
+      await cargar();
+    } catch (e: any) {
+      Aviso.alert('No se pudo guardar', mensajeDeError(e, 'guardar la requisición'));
+    } finally {
+      setGuardando(false);
+    }
+  };
+
   /* El papel sale en hoja de ROCAL o de JD, igual que los otros siete
    * documentos: se usa el mismo cuadro con los dos logos, no uno nuevo. */
-  const generarPdf = async () => {
+  const generarPdf = async (l: Lista) => {
+    if (l.renglones.length === 0) {
+      Aviso.alert('Lista vacía', 'Esta requisición no tiene renglones que imprimir.');
+      return;
+    }
+
     const empresa = await pedirEmpresa();
     if (!empresa) return;
 
-    Aviso.alert(
-      'Vista de muestra',
-      `Aquí saldría la requisición en hoja de ${EMPRESAS[empresa].etiqueta}, lista para compartir al grupo. Todavía no se genera el archivo.`
-    );
+    try {
+      const encabezado = [
+        `Lista: ${l.lista}`,
+        `Semana del ${l.semana}`,
+        l.entrega ? `Entregar en obra el ${comoTexto(l.entrega)}` : '',
+        l.solicitante ? `Solicitante: ${l.solicitante}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await exportarReporte(
+        {
+          titulo: 'CONSTRUCTORA ROCAL',
+          subtitulo: `Requisición semanal de materiales\n${activeProject?.name || 'Obra'}\n${encabezado}`,
+          columnas: ['No.', 'Descripción', 'Cantidad', 'Unidad'],
+          // La cantidad a la derecha; la descripción es larga y va a la izquierda.
+          columnasNumericas: [2],
+          filas: l.renglones.map((r, i) => [i + 1, r.descripcion, r.cantidad, r.unidad]),
+          empresa,
+        },
+        `Requisicion_${l.lista.replace(/[^\w]+/g, '_')}.pdf`
+      );
+    } catch (e: any) {
+      Aviso.alert('No se pudo generar', mensajeDeError(e, 'generar la requisición'));
+    }
   };
 
-  const visibles = MUESTRA.filter((l) => {
+  const visibles = listasObra.filter((l) => {
     if (filtro === 'todas') return true;
     if (filtro === 'camino') return l.estado === 'cotizada' || l.estado === 'medias';
     return l.estado === filtro;
@@ -388,12 +512,12 @@ export default function RequisicionesScreen() {
         </View>
       </View>
 
-      {/* Que quede dicho desde el primer segundo, no hasta que alguien
-          intente guardar y pierda lo que escribió. */}
+      {/* Lo que falta, dicho desde el principio: nadie tiene que descubrir a
+          media semana que la cotización no se guarda en ningún lado. */}
       <View style={estilos.letrero}>
-        <Feather name="eye" size={14} color="#B45309" />
+        <Feather name="info" size={14} color="#B45309" />
         <Text style={estilos.letreroTexto}>
-          Vista de muestra con datos inventados. Todavía no guarda nada.
+          Cotizar, comprar y recibir todavía no se guardan. Sin señal tampoco.
         </Text>
       </View>
 
@@ -454,8 +578,14 @@ export default function RequisicionesScreen() {
           );
         })}
 
-        {visibles.length === 0 ? (
-          <Text style={estilos.vacio}>No hay listas con ese filtro.</Text>
+        {cargando ? (
+          <SkeletonLista filas={3} />
+        ) : visibles.length === 0 ? (
+          <Text style={estilos.vacio}>
+            {listasObra.length === 0
+              ? `Todavía no hay requisiciones en ${activeProject?.name || 'esta obra'}. Levanta la primera con el botón de abajo.`
+              : 'No hay listas con ese filtro.'}
+          </Text>
         ) : null}
 
         <TouchableOpacity style={estilos.botonNueva} onPress={() => setNueva(true)}>
@@ -478,7 +608,7 @@ export default function RequisicionesScreen() {
                   <View style={estilos.datosCaja}>
                     <Text style={estilos.datoLinea}>
                       <Text style={estilos.datoEtiqueta}>Entregar en obra: </Text>
-                      {abierta.entrega}
+                      {abierta.entrega ? comoTexto(abierta.entrega) : 'Sin fecha'}
                     </Text>
                     <Text style={estilos.datoLinea}>
                       <Text style={estilos.datoEtiqueta}>Solicitante: </Text>
@@ -527,7 +657,7 @@ export default function RequisicionesScreen() {
                     </>
                   ) : null}
 
-                  <TouchableOpacity style={estilos.accion} onPress={generarPdf}>
+                  <TouchableOpacity style={estilos.accion} onPress={() => generarPdf(abierta)}>
                     <Feather name="file-text" size={15} color="#FFF" />
                     <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
                   </TouchableOpacity>
@@ -579,13 +709,7 @@ export default function RequisicionesScreen() {
               </View>
 
               <Text style={estilos.etiqueta}>Entregar en obra el</Text>
-              <TextInput
-                style={estilos.campo}
-                placeholder="Ej. 18 de diciembre"
-                placeholderTextColor="#94A3B8"
-                value={entrega}
-                onChangeText={setEntrega}
-              />
+              <SelectorFecha valor={entrega} alCambiar={setEntrega} textoVacio="Sin fecha" />
 
               <Text style={estilos.etiqueta}>Solicitante</Text>
               <View style={estilos.campoFijo}>
@@ -662,10 +786,23 @@ export default function RequisicionesScreen() {
                 multiline
               />
 
-              <TouchableOpacity style={estilos.accion} onPress={generarPdf}>
-                <Feather name="file-text" size={15} color="#FFF" />
-                <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
+              <TouchableOpacity
+                style={[estilos.accion, guardando && { opacity: 0.6 }]}
+                onPress={guardar}
+                disabled={guardando}
+              >
+                {guardando ? (
+                  <ActivityIndicator color="#FFF" />
+                ) : (
+                  <>
+                    <Feather name="save" size={15} color="#FFF" />
+                    <Text style={estilos.accionTexto}>Guardar requisición</Text>
+                  </>
+                )}
               </TouchableOpacity>
+              <Text style={estilos.pista}>
+                Al guardarla la puedes abrir y generar su PDF para mandarla al grupo.
+              </Text>
 
               <TouchableOpacity
                 style={estilos.cerrar}
