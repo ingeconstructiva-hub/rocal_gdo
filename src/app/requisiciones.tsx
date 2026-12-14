@@ -131,6 +131,11 @@ export default function RequisicionesScreen() {
   const [guardando, setGuardando] = useState(false);
 
   const [filtro, setFiltro] = useState<string>('todas');
+  /* La categoría es la lista: Ferretería, Acero, Cemento. Se filtra aparte del
+   * estado porque son preguntas distintas: "qué falta por mandar" no es lo
+   * mismo que "qué le hemos pedido a la ferretería". */
+  const [categoria, setCategoria] = useState<string>('todas');
+  const [busqueda, setBusqueda] = useState('');
   const [abierta, setAbierta] = useState<Lista | null>(null);
   const [nueva, setNueva] = useState(false);
   /* Cuál requisición se está editando. null = se está levantando una nueva. */
@@ -628,11 +633,26 @@ export default function RequisicionesScreen() {
     }
   };
 
+  /* Las categorías salen de lo que ya hay en la obra, no de una lista fija:
+   * si aquí nunca se ha pedido acero, no tiene caso ofrecer ese botón. */
+  const categorias = useMemo(() => {
+    const vistas = new Set(listasObra.map((l) => l.lista));
+    return Array.from(vistas).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [listasObra]);
+
   const visibles = listasObra.filter((l) => {
-    if (filtro === 'todas') return true;
-    if (filtro === 'por_enviar') return ['cotizar', 'cotizada'].includes(l.estado);
-    if (filtro === 'enviadas') return ['camino', 'medias'].includes(l.estado);
-    return l.estado === filtro;
+    if (filtro === 'por_enviar' && !['cotizar', 'cotizada'].includes(l.estado)) return false;
+    if (filtro === 'enviadas' && !['camino', 'medias'].includes(l.estado)) return false;
+    if (filtro === 'cerrada' && l.estado !== 'cerrada') return false;
+
+    if (categoria !== 'todas' && l.lista !== categoria) return false;
+
+    /* El buscador entra a los renglones, que es donde está lo que uno
+     * recuerda: nadie busca "Ferretería", busca "varilla" o "cemento". */
+    const texto = plano(busqueda).trim();
+    if (!texto) return true;
+    return [l.lista, l.semana, l.solicitante, l.observaciones, ...l.renglones.map((r) => r.descripcion)]
+      .some((campo) => plano(campo || '').includes(texto));
   });
 
   const faltantes = (l: Lista) =>
@@ -739,6 +759,51 @@ export default function RequisicionesScreen() {
         ))}
       </View>
 
+      {/* Las categorías en una sola fila que se corre: en una obra con muchas
+          listas, envolverlas empuja las requisiciones fuera de la pantalla. */}
+      {categorias.length > 1 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={estilos.categorias}
+        >
+          {[{ clave: 'todas', etiqueta: 'Todas las listas' }, ...categorias.map((c) => ({ clave: c, etiqueta: c }))].map(
+            (c) => (
+              <TouchableOpacity
+                key={c.clave}
+                style={[estilos.categoria, categoria === c.clave && estilos.categoriaActiva]}
+                onPress={() => setCategoria(c.clave)}
+              >
+                <Text
+                  style={[
+                    estilos.categoriaTexto,
+                    categoria === c.clave && estilos.categoriaTextoActivo,
+                  ]}
+                >
+                  {c.etiqueta}
+                </Text>
+              </TouchableOpacity>
+            )
+          )}
+        </ScrollView>
+      ) : null}
+
+      <View style={estilos.buscador}>
+        <Feather name="search" size={16} color="#64748B" />
+        <TextInput
+          style={estilos.buscadorEntrada}
+          placeholder="Buscar material, semana o quien la pidió..."
+          value={busqueda}
+          onChangeText={setBusqueda}
+          placeholderTextColor="#94A3B8"
+        />
+        {busqueda.length > 0 ? (
+          <TouchableOpacity onPress={() => setBusqueda('')} hitSlop={8}>
+            <Feather name="x" size={16} color="#94A3B8" />
+          </TouchableOpacity>
+        ) : null}
+      </View>
+
       <ScrollView contentContainerStyle={{ padding: 16, paddingTop: 6, paddingBottom: 40 }}>
         {visibles.map((l) => {
           const estado = ESTADOS[l.estado];
@@ -805,7 +870,9 @@ export default function RequisicionesScreen() {
           <Text style={estilos.vacio}>
             {listasObra.length === 0
               ? `Todavía no hay requisiciones en ${activeProject?.name || 'esta obra'}. Levanta la primera con el botón de abajo.`
-              : 'No hay listas con ese filtro.'}
+              : busqueda.trim()
+                ? `Nada que diga "${busqueda.trim()}" en esta obra.`
+                : 'No hay listas con ese filtro.'}
           </Text>
         ) : null}
 
@@ -1194,18 +1261,49 @@ const estilos = StyleSheet.create({
   },
   letreroTexto: { color: '#92400E', fontSize: 12, fontWeight: '600', flex: 1 },
 
-  filtros: { flexDirection: 'row', gap: 7, paddingHorizontal: 16, paddingTop: 14, flexWrap: 'wrap' },
+  /* Botones de dedo, no de mouse: se usan en obra, de pie y con guantes. */
+  filtros: { flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingTop: 14, flexWrap: 'wrap' },
   filtro: {
-    paddingVertical: 6,
-    paddingHorizontal: 13,
-    borderRadius: 20,
+    paddingVertical: 11,
+    paddingHorizontal: 18,
+    borderRadius: 22,
     backgroundColor: '#FFF',
     borderWidth: 1,
     borderColor: '#E2E8F0',
   },
   filtroActivo: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
-  filtroTexto: { fontSize: 12.5, fontWeight: '700', color: '#64748B' },
+  filtroTexto: { fontSize: 14, fontWeight: '700', color: '#64748B' },
   filtroTextoActivo: { color: '#FFF' },
+
+  /* Más chicas que las de estado a propósito: son dos jerarquías, y si las
+   * ocho se ven igual la pantalla queda hecha un muro de botones. */
+  categorias: { flexDirection: 'row', gap: 7, paddingHorizontal: 16, paddingTop: 10 },
+  categoria: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 18,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  categoriaActiva: { backgroundColor: '#FFF', borderColor: '#2563EB' },
+  categoriaTexto: { fontSize: 13, fontWeight: '700', color: '#64748B' },
+  categoriaTextoActivo: { color: '#2563EB' },
+
+  buscador: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 16,
+    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#FFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  buscadorEntrada: { flex: 1, fontSize: 14, color: '#1E293B' },
 
   tarjeta: {
     backgroundColor: '#FFF',
