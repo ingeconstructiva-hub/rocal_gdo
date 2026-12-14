@@ -18,6 +18,7 @@ export const BANDEJAS = {
   planos: '@bandeja_salida_planos',
   caja: '@bandeja_salida_caja',
   ingresos: '@bandeja_salida_ingresos',
+  requisiciones: '@bandeja_salida_requisiciones',
 } as const;
 
 export async function leerBandeja(clave: string): Promise<any[]> {

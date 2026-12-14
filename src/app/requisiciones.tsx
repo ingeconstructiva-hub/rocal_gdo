@@ -14,6 +14,7 @@
  */
 
 import { Feather } from '@expo/vector-icons';
+import * as Crypto from 'expo-crypto';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -33,6 +34,7 @@ import { SkeletonLista } from '../components/Skeleton';
 import { useProject } from '../context/ProjectContext';
 import { useUser } from '../context/UserContext';
 import { Aviso } from '../lib/aviso';
+import { BANDEJAS, guardarEnBandeja, leerBandeja, reemplazarBandeja } from '../lib/bandeja';
 import { mensajeDeError } from '../lib/errores';
 import { exportarReporte } from '../lib/exportar';
 import { regresar } from '../lib/navegar';
@@ -96,6 +98,8 @@ type Lista = {
   /** La última entrega. Vacío mientras no haya llegado nada. */
   recepcion: string;
   estado: Estado;
+  /** Se levantó sin señal y sigue esperando en la bandeja de salida. */
+  pendiente?: boolean;
   renglones: Renglon[];
   cotizaciones?: { proveedor: string; renglones: string; total: string; mejor?: boolean }[];
 };
@@ -264,6 +268,36 @@ export default function RequisicionesScreen() {
       return;
     }
 
+    /* Lo que se levantó sin señal va primero: es lo más nuevo y es lo que más
+     * duda genera ("¿sí se guardó?"). Se queda a la vista hasta que suba. */
+    const pendientes: Lista[] = (await leerBandeja(BANDEJAS.requisiciones))
+      .filter((p: any) => p?.caratula?.project_id === pid)
+      .map((p: any) => ({
+        id: p.caratula.id,
+        lista: p.caratula.lista,
+        semana: p.caratula.semana,
+        entrega: p.caratula.fecha_entrega || '',
+        solicitante: p.caratula.solicitante || '',
+        observaciones: p.caratula.observaciones || '',
+        envio: '',
+        recepcion: '',
+        estado: 'cotizar' as Estado,
+        pendiente: true,
+        renglones: (p.renglones || []).map((r: any) => ({
+          descripcion: r.descripcion,
+          cantidad: Number(r.cantidad),
+          unidad: r.unidad,
+          recibido: 0,
+        })),
+      }));
+
+    // Sin señal no hay a quién preguntarle: se muestra lo que está esperando.
+    if (isOffline) {
+      setListasObra(pendientes);
+      setCargando(false);
+      return;
+    }
+
     setCargando(true);
     try {
       const { data: caratulas, error } = await supabase
@@ -302,8 +336,11 @@ export default function RequisicionesScreen() {
         }
       }
 
-      setListasObra(
-        (caratulas || []).map((c: any) => ({
+      setListasObra([
+        /* Las que ya subieron también están en la base: se quedan las de la
+         * bandeja sólo mientras sigan ahí, y el sincronizador las borra. */
+        ...pendientes.filter((p) => !(caratulas || []).some((c: any) => c.id === p.id)),
+        ...(caratulas || []).map((c: any) => ({
           id: c.id,
           lista: c.lista,
           semana: c.semana,
@@ -314,14 +351,16 @@ export default function RequisicionesScreen() {
           recepcion: c.fecha_recepcion || '',
           estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
           renglones: porLista[c.id] || [],
-        }))
-      );
+        })),
+      ]);
     } catch (e: any) {
       Aviso.alert('No se pudo cargar', mensajeDeError(e, 'cargar las requisiciones'));
     } finally {
       setCargando(false);
     }
-  }, [activeProject]);
+    // Al volver la señal se vuelve a cargar solo: así desaparece el sello de
+    // "sin subir" en cuanto el sincronizador vacía la bandeja.
+  }, [activeProject, isOffline]);
 
   useEffect(() => {
     cargar();
@@ -506,7 +545,7 @@ export default function RequisicionesScreen() {
   /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
    * haber material en camino colgando de esos renglones: cambiarlos ahí
    * dejaría la cotización hablando de otra lista. */
-  const sePuedeEditar = (l: Lista) => l.estado === 'cotizar';
+  const sePuedeEditar = (l: Lista) => l.pendiente || l.estado === 'cotizar';
 
   const abrirParaEditar = (l: Lista) => {
     setAbierta(null);
@@ -544,11 +583,69 @@ export default function RequisicionesScreen() {
       Aviso.alert('Lista vacía', 'Agrega al menos un renglón antes de guardarla.');
       return;
     }
+    /* Sin señal se guarda en el teléfono y se sube solo al volver el internet.
+     * El id lo pone el teléfono para que los renglones sepan de quién son
+     * antes de que exista la fila en la base, y para que un reintento escriba
+     * encima en vez de duplicar la lista. */
     if (isOffline) {
-      Aviso.alert(
-        'Sin conexión',
-        'Esta pantalla todavía no guarda sin señal. Anota la lista y levántala cuando tengas internet.'
-      );
+      // Editar una que ya subió necesita la base; una que sigue en la bandeja
+      // se puede corregir aquí mismo, que es la que acaba de escribir.
+      if (editandoLista && !editandoLista.pendiente) {
+        Aviso.alert(
+          'Sin conexión',
+          'Esta requisición ya está en el servidor y no se puede corregir sin señal. Levántala de nuevo o espera a tener internet.'
+        );
+        return;
+      }
+
+      setGuardando(true);
+      try {
+        const id = editandoLista?.id || Crypto.randomUUID();
+        const registro = {
+          caratula: {
+            id,
+            project_id: pid,
+            lista: listaElegida,
+            semana: rangoSemana(inicioDeSemana()),
+            fecha_entrega: entrega ? entrega.toISOString().slice(0, 10) : null,
+            solicitante: profile?.full_name || profile?.name || null,
+            observaciones: observaciones.trim() || null,
+            estado: 'cotizar',
+            created_by: profile?.id || null,
+            is_active: true,
+          },
+          renglones: renglones.map((r, i) => ({
+            requisicion_id: id,
+            numero: i + 1,
+            descripcion: r.descripcion,
+            cantidad: r.cantidad,
+            unidad: r.unidad,
+            recibido: 0,
+            is_active: true,
+          })),
+        };
+
+        if (editandoLista) {
+          const bandeja = await leerBandeja(BANDEJAS.requisiciones);
+          await reemplazarBandeja(
+            BANDEJAS.requisiciones,
+            bandeja.map((p: any) => (p?.caratula?.id === id ? registro : p))
+          );
+        } else {
+          await guardarEnBandeja(BANDEJAS.requisiciones, registro);
+        }
+
+        cerrarFormulario();
+        await cargar();
+        Aviso.alert(
+          'Guardada en el teléfono',
+          'Se sube sola en cuanto haya señal. Mientras tanto aparece marcada como sin subir.'
+        );
+      } catch (e: any) {
+        Aviso.alert('No se pudo guardar', mensajeDeError(e, 'guardar la requisición en el teléfono'));
+      } finally {
+        setGuardando(false);
+      }
       return;
     }
 
@@ -807,7 +904,7 @@ export default function RequisicionesScreen() {
       <View style={estilos.letrero}>
         <Feather name="info" size={14} color="#B45309" />
         <Text style={estilos.letreroTexto}>
-          Cotizar, comprar y recibir todavía no se guardan. Sin señal tampoco.
+          Cotizar y registrar la compra todavía no se guardan.
         </Text>
       </View>
 
@@ -877,8 +974,19 @@ export default function RequisicionesScreen() {
             <TouchableOpacity key={l.id} style={estilos.tarjeta} onPress={() => setAbierta(l)} activeOpacity={0.7}>
               <View style={estilos.tarjetaFila}>
                 <Text style={estilos.tarjetaTitulo}>{l.lista}</Text>
-                <View style={[estilos.sello, { backgroundColor: estado.fondo }]}>
-                  <Text style={[estilos.selloTexto, { color: estado.color }]}>{estado.etiqueta}</Text>
+                {/* Mientras no suba, lo que importa no es en qué estado va
+                    sino que todavía no la ve nadie más. */}
+                <View
+                  style={[
+                    estilos.sello,
+                    { backgroundColor: l.pendiente ? '#E2E8F0' : estado.fondo },
+                  ]}
+                >
+                  <Text
+                    style={[estilos.selloTexto, { color: l.pendiente ? '#475569' : estado.color }]}
+                  >
+                    {l.pendiente ? 'Sin subir' : estado.etiqueta}
+                  </Text>
                 </View>
               </View>
 
@@ -963,6 +1071,16 @@ export default function RequisicionesScreen() {
                 <>
                   <Text style={estilos.hojaTitulo}>{abierta.lista}</Text>
                   <Text style={estilos.hojaSub}>Semana del {abierta.semana}</Text>
+
+                  {abierta.pendiente ? (
+                    <View style={estilos.letreroPendiente}>
+                      <Feather name="clock" size={14} color="#475569" />
+                      <Text style={estilos.letreroPendienteTexto}>
+                        Guardada en este teléfono. Se sube sola al haber señal; hasta entonces
+                        oficina no la ve y no se puede marcar como enviada.
+                      </Text>
+                    </View>
+                  ) : null}
 
                   <View style={estilos.datosCaja}>
                     <Text style={estilos.datoLinea}>
@@ -1052,7 +1170,7 @@ export default function RequisicionesScreen() {
                   {/* Oficina avisa que ya va en camino; en obra se registra
                       lo que llegó. Son los dos movimientos que hoy se dicen
                       por WhatsApp y se pierden. */}
-                  {esOficina && abierta.estado !== 'camino' && abierta.estado !== 'cerrada' ? (
+                  {esOficina && !abierta.pendiente && abierta.estado !== 'camino' && abierta.estado !== 'cerrada' ? (
                     <TouchableOpacity
                       style={[estilos.accion, estilos.accionHueca]}
                       onPress={() => marcarEnCamino(abierta)}
@@ -1062,7 +1180,7 @@ export default function RequisicionesScreen() {
                     </TouchableOpacity>
                   ) : null}
 
-                  {abierta.estado !== 'cerrada' ? (
+                  {!abierta.pendiente && abierta.estado !== 'cerrada' ? (
                     <TouchableOpacity
                       style={[estilos.accion, estilos.accionHueca]}
                       onPress={() => abrirRecibir(abierta)}
@@ -1342,6 +1460,17 @@ const estilos = StyleSheet.create({
     flex: 1,
   },
   limpiarFiltros: { fontSize: 12, fontWeight: '700', color: '#2563EB' },
+
+  letreroPendiente: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#F1F5F9',
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 10,
+  },
+  letreroPendienteTexto: { color: '#475569', fontSize: 12, fontWeight: '600', flex: 1 },
 
   /* zIndex para que el menu abierto quede encima de las requisiciones y no
    * detras: el ScrollView de la lista viene despues en el arbol. */

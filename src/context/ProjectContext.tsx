@@ -360,6 +360,37 @@ const sincronizarBandejasDeSalida = async () => {
       if (foto_local_uri) await borrarArchivoLocal(foto_local_uri);
     });
 
+    /* --- REQUISICIONES ---
+     * Son dos tablas, así que van una por una: primero la carátula y luego
+     * sus renglones. El id lo generó el teléfono al guardarla, por eso el
+     * upsert es por id y no por local_uuid: si la subida se corta a media
+     * vuelta, el siguiente intento escribe encima en vez de duplicar.
+     *
+     * Los renglones se borran y se vuelven a insertar por la misma razón:
+     * si la primera vuelta alcanzó a meter dos de cinco, insertarlos otra vez
+     * dejaría siete. */
+    await subirUnoPorUno(BANDEJAS.requisiciones, async (pendiente) => {
+      const { caratula, renglones } = pendiente;
+
+      const { error } = await supabase
+        .from('requisiciones')
+        .upsert([caratula], { onConflict: 'id' });
+      if (error) throw error;
+
+      const { error: errorBorrado } = await supabase
+        .from('requisicion_renglones')
+        .delete()
+        .eq('requisicion_id', caratula.id);
+      if (errorBorrado) throw errorBorrado;
+
+      if ((renglones ?? []).length > 0) {
+        const { error: errorRenglones } = await supabase
+          .from('requisicion_renglones')
+          .insert(renglones);
+        if (errorRenglones) throw errorRenglones;
+      }
+    });
+
     if (subidos > 0) {
       setLastSync(Date.now());
       Aviso.alert(
