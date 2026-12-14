@@ -73,6 +73,7 @@ type Lista = {
   semana: string;
   entrega: string;
   solicitante: string;
+  observaciones: string;
   estado: Estado;
   renglones: Renglon[];
   cotizaciones?: { proveedor: string; renglones: string; total: string; mejor?: boolean }[];
@@ -108,6 +109,8 @@ export default function RequisicionesScreen() {
   const [filtro, setFiltro] = useState<string>('todas');
   const [abierta, setAbierta] = useState<Lista | null>(null);
   const [nueva, setNueva] = useState(false);
+  /* Cuál requisición se está editando. null = se está levantando una nueva. */
+  const [editandoLista, setEditandoLista] = useState<Lista | null>(null);
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
@@ -205,6 +208,7 @@ export default function RequisicionesScreen() {
           semana: c.semana,
           entrega: c.fecha_entrega || '',
           solicitante: c.solicitante || '',
+          observaciones: c.observaciones || '',
           estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
           renglones: porLista[c.id] || [],
         }))
@@ -309,6 +313,31 @@ export default function RequisicionesScreen() {
       'Esta pantalla todavía no guarda nada. Es el boceto del módulo para verlo en el teléfono y decidir qué cambia antes de programarlo.'
     );
 
+  /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
+   * haber material en camino colgando de esos renglones: cambiarlos ahí
+   * dejaría la cotización hablando de otra lista. */
+  const sePuedeEditar = (l: Lista) => l.estado === 'cotizar';
+
+  const abrirParaEditar = (l: Lista) => {
+    setAbierta(null);
+    setEditandoLista(l);
+    setListaElegida(l.lista);
+    setEntrega(l.entrega ? new Date(l.entrega + 'T12:00:00') : null);
+    setObservaciones(l.observaciones);
+    setRenglones(l.renglones.map((r) => ({ ...r })));
+    limpiarRenglon();
+    setNueva(true);
+  };
+
+  const cerrarFormulario = () => {
+    setNueva(false);
+    setEditandoLista(null);
+    setRenglones([]);
+    setEntrega(null);
+    setObservaciones('');
+    limpiarRenglon();
+  };
+
   /* Se guarda la carátula y luego sus renglones.
    *
    * Si los renglones fallan después de que la carátula entró, se borra la
@@ -335,6 +364,65 @@ export default function RequisicionesScreen() {
 
     setGuardando(true);
     try {
+      /* Al editar se cambia la carátula y se rehacen los renglones. Son
+       * pocos y se editan antes de cotizar, así que rehacerlos sale más
+       * barato y más claro que ir comparando cuál cambió. */
+      if (editandoLista) {
+        const { error: errorCaratula } = await supabase
+          .from('requisiciones')
+          .update({
+            lista: listaElegida,
+            fecha_entrega: entrega ? entrega.toISOString().slice(0, 10) : null,
+            observaciones: observaciones.trim() || null,
+          })
+          .eq('id', editandoLista.id);
+
+        if (errorCaratula) throw errorCaratula;
+
+        const { error: errorBorrado } = await supabase
+          .from('requisicion_renglones')
+          .delete()
+          .eq('requisicion_id', editandoLista.id);
+
+        if (errorBorrado) throw errorBorrado;
+
+        const nuevos = renglones.map((r, i) => ({
+          requisicion_id: editandoLista.id,
+          numero: i + 1,
+          descripcion: r.descripcion,
+          cantidad: r.cantidad,
+          unidad: r.unidad,
+          recibido: r.recibido || 0,
+          is_active: true,
+        }));
+
+        const { error: errorNuevos } = await supabase
+          .from('requisicion_renglones')
+          .insert(nuevos);
+
+        /* Si los nuevos no entran, los viejos ya se borraron: se reponen con
+         * lo que la pantalla todavía tiene en memoria, para no dejar la
+         * requisición sin renglones. */
+        if (errorNuevos) {
+          await supabase.from('requisicion_renglones').insert(
+            editandoLista.renglones.map((r, i) => ({
+              requisicion_id: editandoLista.id,
+              numero: i + 1,
+              descripcion: r.descripcion,
+              cantidad: r.cantidad,
+              unidad: r.unidad,
+              recibido: r.recibido || 0,
+              is_active: true,
+            }))
+          );
+          throw errorNuevos;
+        }
+
+        cerrarFormulario();
+        await cargar();
+        return;
+      }
+
       const { data: creada, error } = await supabase
         .from('requisiciones')
         .insert([
@@ -374,11 +462,7 @@ export default function RequisicionesScreen() {
         throw errorRenglones;
       }
 
-      setNueva(false);
-      setRenglones([]);
-      setEntrega(null);
-      setObservaciones('');
-      limpiarRenglon();
+      cerrarFormulario();
       await cargar();
     } catch (e: any) {
       Aviso.alert('No se pudo guardar', mensajeDeError(e, 'guardar la requisición'));
@@ -588,7 +672,13 @@ export default function RequisicionesScreen() {
           </Text>
         ) : null}
 
-        <TouchableOpacity style={estilos.botonNueva} onPress={() => setNueva(true)}>
+        <TouchableOpacity
+          style={estilos.botonNueva}
+          onPress={() => {
+            setEditandoLista(null);
+            setNueva(true);
+          }}
+        >
           <Feather name="plus-circle" size={18} color="#FFF" />
           <Text style={estilos.botonNuevaTexto}>Nueva lista semanal</Text>
         </TouchableOpacity>
@@ -624,10 +714,14 @@ export default function RequisicionesScreen() {
                         <Text style={estilos.renglonNo}>{i + 1}</Text>
                         <View style={{ flex: 1 }}>
                           <Text style={estilos.renglonTexto}>{r.descripcion}</Text>
-                          {r.recibido !== undefined ? (
+                          {/* Solo cuando ya empezó a llegar. En una lista
+                              recién levantada, "llegaron 0 de 1" en ámbar
+                              parece un problema y no lo es: nadie ha ido
+                              por el material todavía. */}
+                          {(r.recibido ?? 0) > 0 ? (
                             <Text style={[estilos.renglonRecibido, falta && { color: '#B45309' }]}>
                               {falta
-                                ? `Llegaron ${r.recibido} de ${r.cantidad} · faltan ${r.cantidad - r.recibido}`
+                                ? `Llegaron ${r.recibido} de ${r.cantidad} · faltan ${r.cantidad - (r.recibido ?? 0)}`
                                 : 'Completo'}
                             </Text>
                           ) : null}
@@ -655,6 +749,16 @@ export default function RequisicionesScreen() {
                         </View>
                       ))}
                     </>
+                  ) : null}
+
+                  {sePuedeEditar(abierta) ? (
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca]}
+                      onPress={() => abrirParaEditar(abierta)}
+                    >
+                      <Feather name="edit-2" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Editar la lista</Text>
+                    </TouchableOpacity>
                   ) : null}
 
                   <TouchableOpacity style={estilos.accion} onPress={() => generarPdf(abierta)}>
@@ -688,7 +792,14 @@ export default function RequisicionesScreen() {
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setNueva(false)} />
           <View style={estilos.hoja}>
             <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-              <Text style={estilos.hojaTitulo}>Nueva lista semanal</Text>
+              <Text style={estilos.hojaTitulo}>
+                {editandoLista ? 'Editar la lista' : 'Nueva lista semanal'}
+              </Text>
+              {editandoLista ? (
+                <Text style={estilos.hojaSub}>
+                  {editandoLista.lista} · semana del {editandoLista.semana}
+                </Text>
+              ) : null}
 
               <Text style={estilos.etiqueta}>Lista</Text>
               {/* El mismo desplegable de bitácora y documentos: adentro trae
@@ -796,7 +907,9 @@ export default function RequisicionesScreen() {
                 ) : (
                   <>
                     <Feather name="save" size={15} color="#FFF" />
-                    <Text style={estilos.accionTexto}>Guardar requisición</Text>
+                    <Text style={estilos.accionTexto}>
+                      {editandoLista ? 'Guardar cambios' : 'Guardar requisición'}
+                    </Text>
                   </>
                 )}
               </TouchableOpacity>
@@ -804,14 +917,7 @@ export default function RequisicionesScreen() {
                 Al guardarla la puedes abrir y generar su PDF para mandarla al grupo.
               </Text>
 
-              <TouchableOpacity
-                style={estilos.cerrar}
-                onPress={() => {
-                  setNueva(false);
-                  setRenglones([]);
-                  limpiarRenglon();
-                }}
-              >
+              <TouchableOpacity style={estilos.cerrar} onPress={cerrarFormulario}>
                 <Text style={estilos.cerrarTexto}>Cerrar</Text>
               </TouchableOpacity>
             </ScrollView>
