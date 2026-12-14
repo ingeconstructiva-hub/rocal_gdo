@@ -15,7 +15,7 @@
  */
 
 import { Feather } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -26,8 +26,11 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { pedirEmpresa } from '../components/SelectorEmpresa';
 import { useProject } from '../context/ProjectContext';
+import Almacen from '../lib/almacen';
 import { Aviso } from '../lib/aviso';
+import { EMPRESAS } from '../lib/membretes';
 import { regresar } from '../lib/navegar';
 
 /* Los estados por los que pasa una lista. El color es el mismo criterio que
@@ -136,7 +139,11 @@ const FILTROS = [
   { clave: 'cerrada', etiqueta: 'Cerradas' },
 ] as const;
 
-const LISTAS_CONOCIDAS = ['Ferretería', 'Cemento y agregados', 'Acero', 'Eléctrico'];
+/* Con las que se arranca. Las que agregue el usuario se suman a estas y se
+ * quedan guardadas en el telefono, para no volver a escribirlas cada vez.
+ * Son solo nombres: no es informacion de obra, asi que vivir aqui basta. */
+const LISTAS_DE_FABRICA = ['Ferretería', 'Cemento y agregados', 'Acero', 'Eléctrico'];
+const LLAVE_LISTAS = '@listas_requisicion';
 
 export default function RequisicionesScreen() {
   const { activeProject } = useProject();
@@ -146,15 +153,73 @@ export default function RequisicionesScreen() {
   const [nueva, setNueva] = useState(false);
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
-  const [listaElegida, setListaElegida] = useState(LISTAS_CONOCIDAS[0]);
+  const [listas, setListas] = useState<string[]>(LISTAS_DE_FABRICA);
+  const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
   const [entrega, setEntrega] = useState('');
   const [observaciones, setObservaciones] = useState('');
+
+  // El cuadro para bautizar una lista nueva.
+  const [nombrando, setNombrando] = useState(false);
+  const [nombreNuevo, setNombreNuevo] = useState('');
+
+  /* Las listas propias se leen al abrir la pantalla. Si no hay nada guardado,
+   * quedan las de fábrica. */
+  useEffect(() => {
+    Almacen.getItem(LLAVE_LISTAS)
+      .then((guardado) => {
+        if (!guardado) return;
+        const propias = JSON.parse(guardado);
+        if (Array.isArray(propias) && propias.length) {
+          setListas([...LISTAS_DE_FABRICA, ...propias.filter((n: string) => !LISTAS_DE_FABRICA.includes(n))]);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const guardarLista = async () => {
+    const nombre = nombreNuevo.trim();
+    if (!nombre) return;
+
+    // Si ya existe, se elige la que hay en vez de duplicarla.
+    const yaEsta = listas.find((n) => n.toLowerCase() === nombre.toLowerCase());
+    if (yaEsta) {
+      setListaElegida(yaEsta);
+      setNombrando(false);
+      setNombreNuevo('');
+      return;
+    }
+
+    const actualizadas = [...listas, nombre];
+    setListas(actualizadas);
+    setListaElegida(nombre);
+    setNombrando(false);
+    setNombreNuevo('');
+
+    try {
+      const propias = actualizadas.filter((n) => !LISTAS_DE_FABRICA.includes(n));
+      await Almacen.setItem(LLAVE_LISTAS, JSON.stringify(propias));
+    } catch {
+      // Que no se guarde el nombre no debe tumbar la captura.
+    }
+  };
 
   const deMuestra = () =>
     Aviso.alert(
       'Vista de muestra',
       'Esta pantalla todavía no guarda nada. Es el boceto del módulo para verlo en el teléfono y decidir qué cambia antes de programarlo.'
     );
+
+  /* El papel sale en hoja de ROCAL o de JD, igual que los otros siete
+   * documentos: se usa el mismo cuadro con los dos logos, no uno nuevo. */
+  const generarPdf = async () => {
+    const empresa = await pedirEmpresa();
+    if (!empresa) return;
+
+    Aviso.alert(
+      'Vista de muestra',
+      `Aquí saldría la requisición en hoja de ${EMPRESAS[empresa].etiqueta}, lista para compartir al grupo. Todavía no se genera el archivo.`
+    );
+  };
 
   const visibles = MUESTRA.filter((l) => {
     if (filtro === 'todas') return true;
@@ -320,7 +385,7 @@ export default function RequisicionesScreen() {
                     </>
                   ) : null}
 
-                  <TouchableOpacity style={estilos.accion} onPress={deMuestra}>
+                  <TouchableOpacity style={estilos.accion} onPress={generarPdf}>
                     <Feather name="file-text" size={15} color="#FFF" />
                     <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
                   </TouchableOpacity>
@@ -345,6 +410,35 @@ export default function RequisicionesScreen() {
         </View>
       </Modal>
 
+      {/* ---------- Bautizar una lista ---------- */}
+      <Modal visible={nombrando} transparent animationType="fade" onRequestClose={() => setNombrando(false)}>
+        <Pressable style={estilos.fondo} onPress={() => setNombrando(false)}>
+          <Pressable style={estilos.cuadrito}>
+            <Text style={estilos.hojaTitulo}>Nueva lista</Text>
+            <Text style={estilos.hojaSub}>
+              Queda guardada en este teléfono y aparece la próxima vez.
+            </Text>
+
+            <TextInput
+              style={estilos.campo}
+              placeholder="Ej. Plomería, Pintura, Herrería"
+              placeholderTextColor="#94A3B8"
+              value={nombreNuevo}
+              onChangeText={setNombreNuevo}
+              autoFocus
+            />
+
+            <TouchableOpacity style={estilos.accion} onPress={guardarLista}>
+              <Text style={estilos.accionTexto}>Agregar</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={estilos.cerrar} onPress={() => setNombrando(false)}>
+              <Text style={estilos.cerrarTexto}>Cancelar</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       {/* ---------- La lista nueva ---------- */}
       <Modal visible={nueva} animationType="slide" transparent onRequestClose={() => setNueva(false)}>
         <View style={estilos.fondo}>
@@ -355,7 +449,7 @@ export default function RequisicionesScreen() {
 
               <Text style={estilos.etiqueta}>Lista</Text>
               <View style={estilos.chips}>
-                {LISTAS_CONOCIDAS.map((n) => (
+                {listas.map((n) => (
                   <TouchableOpacity
                     key={n}
                     style={[estilos.chip, listaElegida === n && estilos.chipActivo]}
@@ -364,6 +458,12 @@ export default function RequisicionesScreen() {
                     <Text style={[estilos.chipTexto, listaElegida === n && estilos.chipTextoActivo]}>{n}</Text>
                   </TouchableOpacity>
                 ))}
+
+                {/* La que falte se agrega aquí y queda para la próxima. */}
+                <TouchableOpacity style={estilos.chipOtra} onPress={() => setNombrando(true)}>
+                  <Feather name="plus" size={13} color="#2563EB" />
+                  <Text style={estilos.chipOtraTexto}>Otra</Text>
+                </TouchableOpacity>
               </View>
 
               <Text style={estilos.etiqueta}>Semana</Text>
@@ -391,7 +491,15 @@ export default function RequisicionesScreen() {
                 <Feather name="plus" size={15} color="#2563EB" />
                 <Text style={estilos.agregarRenglonTexto}>Agregar renglón</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={estilos.agregarRenglon} onPress={deMuestra}>
+              <TouchableOpacity
+                style={estilos.agregarRenglon}
+                onPress={() =>
+                  Aviso.alert(
+                    'Copiar la semana pasada',
+                    `Traería los renglones de la última lista de ${listaElegida} de esta obra, con sus descripciones y unidades, para solo ajustar cantidades. Todavía no lo hace.`
+                  )
+                }
+              >
                 <Feather name="copy" size={15} color="#2563EB" />
                 <Text style={estilos.agregarRenglonTexto}>Copiar la de la semana pasada</Text>
               </TouchableOpacity>
@@ -406,7 +514,8 @@ export default function RequisicionesScreen() {
                 multiline
               />
 
-              <TouchableOpacity style={estilos.accion} onPress={deMuestra}>
+              <TouchableOpacity style={estilos.accion} onPress={generarPdf}>
+                <Feather name="file-text" size={15} color="#FFF" />
                 <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
               </TouchableOpacity>
 
@@ -575,6 +684,20 @@ const estilos = StyleSheet.create({
   chipActivo: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
   chipTexto: { fontSize: 12.5, fontWeight: '700', color: '#475569' },
   chipTextoActivo: { color: '#FFF' },
+
+  chipOtra: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: '#93C5FD',
+  },
+  chipOtraTexto: { fontSize: 12.5, fontWeight: '700', color: '#2563EB' },
+  cuadrito: { backgroundColor: '#FFF', borderRadius: 20, padding: 20 },
 
   agregarRenglon: {
     flexDirection: 'row',
