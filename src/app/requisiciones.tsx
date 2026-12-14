@@ -48,6 +48,21 @@ const comoTexto = (iso: string) => {
     .toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' });
 };
 
+/* Las de envío y recepción sí traen hora: entre que oficina avisa y el
+ * material llega puede ser el mismo día, y "18 de diciembre" en las dos
+ * líneas no dice nada. Esta sí es un instante real, así que se deja que el
+ * teléfono la pase a la hora de aquí. */
+const comoFechaHora = (iso: string) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('es-MX', {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+};
+
 /* Los estados por los que pasa una lista. El color es el mismo criterio que
  * en el resto de la app: ámbar lo que espera a alguien, verde lo cerrado. */
 const ESTADOS = {
@@ -76,6 +91,10 @@ type Lista = {
   entrega: string;
   solicitante: string;
   observaciones: string;
+  /** Cuándo avisó oficina que ya iba. Vacío mientras no se haya mandado. */
+  envio: string;
+  /** La última entrega. Vacío mientras no haya llegado nada. */
+  recepcion: string;
   estado: Estado;
   renglones: Renglon[];
   cotizaciones?: { proveedor: string; renglones: string; total: string; mejor?: boolean }[];
@@ -90,8 +109,11 @@ const plano = (s: string) =>
 
 const FILTROS = [
   { clave: 'todas', etiqueta: 'Todas' },
-  { clave: 'cotizar', etiqueta: 'Por cotizar' },
-  { clave: 'camino', etiqueta: 'En camino' },
+  /* "Por enviar" y "Enviadas" parten la lista por lo único que se pregunta a
+   * media semana: cuáles siguen esperando a oficina y cuáles ya salieron. Una
+   * enviada a medias sigue contando como enviada: ya se mandó. */
+  { clave: 'por_enviar', etiqueta: 'Por enviar' },
+  { clave: 'enviadas', etiqueta: 'Enviadas' },
   { clave: 'cerrada', etiqueta: 'Cerradas' },
 ] as const;
 
@@ -217,6 +239,8 @@ export default function RequisicionesScreen() {
           entrega: c.fecha_entrega || '',
           solicitante: c.solicitante || '',
           observaciones: c.observaciones || '',
+          envio: c.fecha_envio || '',
+          recepcion: c.fecha_recepcion || '',
           estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
           renglones: porLista[c.id] || [],
         }))
@@ -331,7 +355,7 @@ export default function RequisicionesScreen() {
           onPress: async () => {
             const { error } = await supabase
               .from('requisiciones')
-              .update({ estado: 'camino' })
+              .update({ estado: 'camino', fecha_envio: new Date().toISOString() })
               .eq('id', l.id);
 
             if (error) {
@@ -385,7 +409,12 @@ export default function RequisicionesScreen() {
       const completa = actualizados.every((r) => (r.recibido ?? 0) >= r.cantidad);
       const { error: errorEstado } = await supabase
         .from('requisiciones')
-        .update({ estado: completa ? 'cerrada' : 'medias' })
+        /* La fecha se mueve con cada entrega: en una lista que llegó en dos
+         * vueltas, la que importa es la de la vuelta que la completó. */
+        .update({
+          estado: completa ? 'cerrada' : 'medias',
+          fecha_recepcion: new Date().toISOString(),
+        })
         .eq('id', recibiendo.id);
       if (errorEstado) throw errorEstado;
 
@@ -601,7 +630,8 @@ export default function RequisicionesScreen() {
 
   const visibles = listasObra.filter((l) => {
     if (filtro === 'todas') return true;
-    if (filtro === 'camino') return ['cotizada', 'camino', 'medias'].includes(l.estado);
+    if (filtro === 'por_enviar') return ['cotizar', 'cotizada'].includes(l.estado);
+    if (filtro === 'enviadas') return ['camino', 'medias'].includes(l.estado);
     return l.estado === filtro;
   });
 
@@ -739,6 +769,23 @@ export default function RequisicionesScreen() {
                   </View>
                 ) : null}
 
+                {/* En la tarjeta cabe una sola: si ya llegó, la de llegada es
+                  * la que contesta; si no, la de cuándo salió. */}
+                {l.recepcion || l.envio ? (
+                  <View style={estilos.dato}>
+                    <Feather
+                      name={l.recepcion ? 'check-circle' : 'truck'}
+                      size={12}
+                      color="#64748B"
+                    />
+                    <Text style={estilos.datoTexto}>
+                      {l.recepcion
+                        ? `llegó ${comoFechaHora(l.recepcion)}`
+                        : `se mandó ${comoFechaHora(l.envio)}`}
+                    </Text>
+                  </View>
+                ) : null}
+
                 {l.estado === 'medias' ? (
                   <View style={estilos.dato}>
                     <Feather name="alert-circle" size={12} color="#B45309" />
@@ -794,6 +841,20 @@ export default function RequisicionesScreen() {
                       <Text style={estilos.datoEtiqueta}>Solicitante: </Text>
                       {abierta.solicitante}
                     </Text>
+                    {/* Solo cuando ya pasaron: una línea que dice "Sin fecha"
+                      * en una lista recién levantada no informa nada. */}
+                    {abierta.envio ? (
+                      <Text style={estilos.datoLinea}>
+                        <Text style={estilos.datoEtiqueta}>Se mandó: </Text>
+                        {comoFechaHora(abierta.envio)}
+                      </Text>
+                    ) : null}
+                    {abierta.recepcion ? (
+                      <Text style={estilos.datoLinea}>
+                        <Text style={estilos.datoEtiqueta}>Llegó a obra: </Text>
+                        {comoFechaHora(abierta.recepcion)}
+                      </Text>
+                    ) : null}
                   </View>
 
                   <Text style={estilos.seccion}>Renglones</Text>
