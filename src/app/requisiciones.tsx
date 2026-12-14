@@ -122,6 +122,72 @@ const FILTROS = [
  * que residente y oficina ven la misma lista. */
 const LISTAS_DE_FABRICA = ['Ferretería', 'Cemento y agregados', 'Acero', 'Eléctrico'];
 
+/* Desplegable para filtrar. No es el SelectorCategoria de bitácora porque ese
+ * guarda categorías en la base y ofrece "Agregar otra"; aquí sólo se escoge
+ * entre lo que ya hay. Se ve igual a propósito.
+ *
+ * El menú va encima de las requisiciones, no las empuja hacia abajo: con dos
+ * desplegables abriéndose en fila, empujar movería la lista cada vez. */
+function Desplegable({
+  rotulo,
+  valor,
+  opciones,
+  alCambiar,
+}: {
+  rotulo: string;
+  valor: string;
+  opciones: { clave: string; etiqueta: string }[];
+  alCambiar: (clave: string) => void;
+}) {
+  const [abierto, setAbierto] = useState(false);
+  const actual = opciones.find((o) => o.clave === valor);
+
+  return (
+    <View style={[{ flex: 1 }, abierto && { zIndex: 30 }]}>
+      <TouchableOpacity
+        style={[estilos.desplegable, abierto && estilos.desplegableAbierto]}
+        onPress={() => setAbierto(!abierto)}
+        activeOpacity={0.7}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={estilos.desplegableRotulo}>{rotulo}</Text>
+          <Text style={estilos.desplegableValor} numberOfLines={1}>
+            {actual?.etiqueta || opciones[0]?.etiqueta || ''}
+          </Text>
+        </View>
+        <Feather name={abierto ? 'chevron-up' : 'chevron-down'} size={18} color="#64748B" />
+      </TouchableOpacity>
+
+      {abierto ? (
+        <View style={estilos.menu}>
+          {/* Se corre por dentro: una obra con quince listas taparía toda la
+              pantalla con el menú abierto. */}
+          <ScrollView style={{ maxHeight: 230 }} showsVerticalScrollIndicator={false}>
+            {opciones.map((o) => (
+              <TouchableOpacity
+                key={o.clave}
+                style={[estilos.menuRenglon, valor === o.clave && estilos.menuRenglonActivo]}
+                onPress={() => {
+                  alCambiar(o.clave);
+                  setAbierto(false);
+                }}
+              >
+                <Text
+                  style={[estilos.menuTexto, valor === o.clave && estilos.menuTextoActivo]}
+                  numberOfLines={1}
+                >
+                  {o.etiqueta}
+                </Text>
+                {valor === o.clave ? <Feather name="check" size={15} color="#2563EB" /> : null}
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export default function RequisicionesScreen() {
   const { activeProject, isOffline } = useProject();
   const { profile } = useUser();
@@ -765,52 +831,27 @@ export default function RequisicionesScreen() {
       </View>
 
       <View style={estilos.filtros}>
-        {FILTROS.map((f) => (
-          <TouchableOpacity
-            key={f.clave}
-            style={[estilos.filtro, filtro === f.clave && estilos.filtroActivo]}
-            onPress={() => setFiltro(f.clave)}
-          >
-            <Text style={[estilos.filtroTexto, filtro === f.clave && estilos.filtroTextoActivo]}>
-              {f.etiqueta}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
+        <Desplegable
+          rotulo="ESTADO"
+          valor={filtro}
+          opciones={FILTROS.map((f) => ({ clave: f.clave, etiqueta: f.etiqueta }))}
+          alCambiar={setFiltro}
+        />
 
-      {/* Las categorías en una sola fila que se corre: en una obra con muchas
-          listas, envolverlas empuja las requisiciones fuera de la pantalla. */}
-      {categorias.length > 1 ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          /* Sin esto la fila se estira a lo alto y cada botón sale del alto de
-           * la pantalla: un ScrollView horizontal toma todo el espacio libre y
-           * estira a sus hijos. flexGrow lo deja del alto de su contenido y
-           * alignItems impide que los botones se estiren dentro. */
-          style={estilos.categoriasFila}
-          contentContainerStyle={estilos.categorias}
-        >
-          {[{ clave: 'todas', etiqueta: 'Todas las listas' }, ...categorias.map((c) => ({ clave: c, etiqueta: c }))].map(
-            (c) => (
-              <TouchableOpacity
-                key={c.clave}
-                style={[estilos.categoria, categoria === c.clave && estilos.categoriaActiva]}
-                onPress={() => setCategoria(c.clave)}
-              >
-                <Text
-                  style={[
-                    estilos.categoriaTexto,
-                    categoria === c.clave && estilos.categoriaTextoActivo,
-                  ]}
-                >
-                  {c.etiqueta}
-                </Text>
-              </TouchableOpacity>
-            )
-          )}
-        </ScrollView>
-      ) : null}
+        {/* El de listas sólo cuando hay de dónde escoger: con una sola lista
+            sería un desplegable de una opción. */}
+        {categorias.length > 1 ? (
+          <Desplegable
+            rotulo="LISTA"
+            valor={categoria}
+            opciones={[
+              { clave: 'todas', etiqueta: 'Todas' },
+              ...categorias.map((c) => ({ clave: c, etiqueta: c })),
+            ]}
+            alCambiar={setCategoria}
+          />
+        ) : null}
+      </View>
 
       <View style={estilos.buscador}>
         <Feather name="search" size={16} color="#64748B" />
@@ -1286,28 +1327,6 @@ const estilos = StyleSheet.create({
   letreroTexto: { color: '#92400E', fontSize: 12, fontWeight: '600', flex: 1 },
 
   /* Botones de dedo, no de mouse: se usan en obra, de pie y con guantes. */
-  filtros: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingTop: 8,
-    flexWrap: 'wrap',
-  },
-  filtro: {
-    paddingVertical: 11,
-    paddingHorizontal: 18,
-    borderRadius: 22,
-    backgroundColor: '#FFF',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  filtroActivo: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
-  filtroTexto: { fontSize: 14, fontWeight: '700', color: '#64748B' },
-  filtroTextoActivo: { color: '#FFF' },
-
-  /* Más chicas que las de estado a propósito: son dos jerarquías, y si las
-   * ocho se ven igual la pantalla queda hecha un muro de botones. */
   rotuloFiltros: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1324,26 +1343,58 @@ const estilos = StyleSheet.create({
   },
   limpiarFiltros: { fontSize: 12, fontWeight: '700', color: '#2563EB' },
 
-  categoriasFila: { flexGrow: 0, flexShrink: 0 },
-  categorias: {
+  /* zIndex para que el menu abierto quede encima de las requisiciones y no
+   * detras: el ScrollView de la lista viene despues en el arbol. */
+  filtros: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    zIndex: 20,
+  },
+  desplegable: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 2,
-  },
-  categoria: {
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderRadius: 18,
-    backgroundColor: '#F1F5F9',
+    gap: 6,
+    backgroundColor: '#FFF',
     borderWidth: 1,
-    borderColor: 'transparent',
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
   },
-  categoriaActiva: { backgroundColor: '#FFF', borderColor: '#2563EB' },
-  categoriaTexto: { fontSize: 13, fontWeight: '700', color: '#64748B' },
-  categoriaTextoActivo: { color: '#2563EB' },
+  desplegableAbierto: { borderColor: '#2563EB' },
+  desplegableRotulo: { fontSize: 10, fontWeight: '800', color: '#94A3B8', letterSpacing: 0.8 },
+  desplegableValor: { fontSize: 14, fontWeight: '700', color: '#0F172A', marginTop: 1 },
+  menu: {
+    position: 'absolute',
+    top: '100%',
+    left: 0,
+    right: 0,
+    marginTop: 4,
+    backgroundColor: '#FFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    overflow: 'hidden',
+    zIndex: 40,
+    elevation: 8,
+    boxShadow: '0px 6px 14px rgba(15, 23, 42, 0.12)',
+  },
+  menuRenglon: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 11,
+    paddingHorizontal: 13,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+  },
+  menuRenglonActivo: { backgroundColor: '#EFF6FF' },
+  menuTexto: { fontSize: 13.5, fontWeight: '600', color: '#334155', flex: 1 },
+  menuTextoActivo: { color: '#2563EB', fontWeight: '700' },
 
   buscador: {
     flexDirection: 'row',
