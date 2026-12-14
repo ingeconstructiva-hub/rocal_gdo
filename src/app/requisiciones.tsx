@@ -245,6 +245,23 @@ export default function RequisicionesScreen() {
     limpiarRenglon();
   };
 
+  const limpiarTodo = () =>
+    Aviso.alert(
+      'Limpiar la lista',
+      `Se quitan los ${renglones.length} renglones y la lista queda en blanco. Lo escrito no se recupera.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Limpiar',
+          style: 'destructive',
+          onPress: () => {
+            setRenglones([]);
+            limpiarRenglon();
+          },
+        },
+      ]
+    );
+
   /* Trae los renglones de la última lista de ese mismo tipo. No pisa lo que
    * ya se escribió: solo agrega lo que falta. */
   const copiarSemanaPasada = () => {
@@ -575,9 +592,16 @@ export default function RequisicionesScreen() {
                 <Text style={estilos.campoFijoTexto}>Se guarda solo, con tu nombre</Text>
               </View>
 
-              <Text style={estilos.etiqueta}>
-                Renglones{renglones.length > 0 ? ` (${renglones.length})` : ''}
-              </Text>
+              <View style={estilos.filaRotulo}>
+                <Text style={[estilos.etiqueta, { marginBottom: 0 }]}>
+                  Renglones{renglones.length > 0 ? ` (${renglones.length})` : ''}
+                </Text>
+                {renglones.length > 0 ? (
+                  <TouchableOpacity onPress={limpiarTodo} style={{ padding: 4 }}>
+                    <Text style={estilos.limpiarTexto}>Limpiar todo</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
 
               {renglones.map((r, i) =>
                 editando === i ? (
@@ -802,6 +826,15 @@ const estilos = StyleSheet.create({
     paddingHorizontal: 14,
   },
   campoFijoTexto: { fontSize: 14, color: '#475569' },
+
+  filaRotulo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 14,
+    marginBottom: 6,
+  },
+  limpiarTexto: { color: '#EF4444', fontSize: 12.5, fontWeight: '700' },
 
   renglonNuevo: {
     flexDirection: 'row',
