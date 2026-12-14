@@ -745,6 +745,25 @@ export default function RequisicionesScreen() {
         </Text>
       </View>
 
+      {/* Dicho con todas sus letras: sin el rótulo, una fila de botones
+          redondos arriba de una lista parece una barra de pestañas. */}
+      <View style={estilos.rotuloFiltros}>
+        <Feather name="filter" size={13} color="#64748B" />
+        <Text style={estilos.rotuloFiltrosTexto}>FILTRAR</Text>
+        {filtro !== 'todas' || categoria !== 'todas' || busqueda ? (
+          <TouchableOpacity
+            onPress={() => {
+              setFiltro('todas');
+              setCategoria('todas');
+              setBusqueda('');
+            }}
+            hitSlop={8}
+          >
+            <Text style={estilos.limpiarFiltros}>Quitar filtros</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
+
       <View style={estilos.filtros}>
         {FILTROS.map((f) => (
           <TouchableOpacity
@@ -765,6 +784,11 @@ export default function RequisicionesScreen() {
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          /* Sin esto la fila se estira a lo alto y cada botón sale del alto de
+           * la pantalla: un ScrollView horizontal toma todo el espacio libre y
+           * estira a sus hijos. flexGrow lo deja del alto de su contenido y
+           * alignItems impide que los botones se estiren dentro. */
+          style={estilos.categoriasFila}
           contentContainerStyle={estilos.categorias}
         >
           {[{ clave: 'todas', etiqueta: 'Todas las listas' }, ...categorias.map((c) => ({ clave: c, etiqueta: c }))].map(
@@ -1262,7 +1286,14 @@ const estilos = StyleSheet.create({
   letreroTexto: { color: '#92400E', fontSize: 12, fontWeight: '600', flex: 1 },
 
   /* Botones de dedo, no de mouse: se usan en obra, de pie y con guantes. */
-  filtros: { flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingTop: 14, flexWrap: 'wrap' },
+  filtros: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    flexWrap: 'wrap',
+  },
   filtro: {
     paddingVertical: 11,
     paddingHorizontal: 18,
@@ -1277,7 +1308,31 @@ const estilos = StyleSheet.create({
 
   /* Más chicas que las de estado a propósito: son dos jerarquías, y si las
    * ocho se ven igual la pantalla queda hecha un muro de botones. */
-  categorias: { flexDirection: 'row', gap: 7, paddingHorizontal: 16, paddingTop: 10 },
+  rotuloFiltros: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+  },
+  rotuloFiltrosTexto: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#64748B',
+    letterSpacing: 1,
+    flex: 1,
+  },
+  limpiarFiltros: { fontSize: 12, fontWeight: '700', color: '#2563EB' },
+
+  categoriasFila: { flexGrow: 0, flexShrink: 0 },
+  categorias: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 2,
+  },
   categoria: {
     paddingVertical: 8,
     paddingHorizontal: 14,
