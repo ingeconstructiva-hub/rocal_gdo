@@ -15,7 +15,7 @@
  */
 
 import { Feather } from '@expo/vector-icons';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -26,9 +26,9 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SelectorCategoria } from '../components/SelectorCategoria';
 import { pedirEmpresa } from '../components/SelectorEmpresa';
 import { useProject } from '../context/ProjectContext';
-import Almacen from '../lib/almacen';
 import { Aviso } from '../lib/aviso';
 import { EMPRESAS } from '../lib/membretes';
 import { regresar } from '../lib/navegar';
@@ -139,69 +139,22 @@ const FILTROS = [
   { clave: 'cerrada', etiqueta: 'Cerradas' },
 ] as const;
 
-/* Con las que se arranca. Las que agregue el usuario se suman a estas y se
- * quedan guardadas en el telefono, para no volver a escribirlas cada vez.
- * Son solo nombres: no es informacion de obra, asi que vivir aqui basta. */
+/* Las de fabrica. Las que invente la obra las guarda el SelectorCategoria,
+ * el mismo que usan bitacora y documentos: viven en la base y por obra, asi
+ * que residente y oficina ven la misma lista. */
 const LISTAS_DE_FABRICA = ['Ferretería', 'Cemento y agregados', 'Acero', 'Eléctrico'];
-const LLAVE_LISTAS = '@listas_requisicion';
 
 export default function RequisicionesScreen() {
-  const { activeProject } = useProject();
+  const { activeProject, isOffline } = useProject();
 
   const [filtro, setFiltro] = useState<string>('todas');
   const [abierta, setAbierta] = useState<Lista | null>(null);
   const [nueva, setNueva] = useState(false);
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
-  const [listas, setListas] = useState<string[]>(LISTAS_DE_FABRICA);
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
   const [entrega, setEntrega] = useState('');
   const [observaciones, setObservaciones] = useState('');
-
-  // El cuadro para bautizar una lista nueva.
-  const [nombrando, setNombrando] = useState(false);
-  const [nombreNuevo, setNombreNuevo] = useState('');
-
-  /* Las listas propias se leen al abrir la pantalla. Si no hay nada guardado,
-   * quedan las de fábrica. */
-  useEffect(() => {
-    Almacen.getItem(LLAVE_LISTAS)
-      .then((guardado) => {
-        if (!guardado) return;
-        const propias = JSON.parse(guardado);
-        if (Array.isArray(propias) && propias.length) {
-          setListas([...LISTAS_DE_FABRICA, ...propias.filter((n: string) => !LISTAS_DE_FABRICA.includes(n))]);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const guardarLista = async () => {
-    const nombre = nombreNuevo.trim();
-    if (!nombre) return;
-
-    // Si ya existe, se elige la que hay en vez de duplicarla.
-    const yaEsta = listas.find((n) => n.toLowerCase() === nombre.toLowerCase());
-    if (yaEsta) {
-      setListaElegida(yaEsta);
-      setNombrando(false);
-      setNombreNuevo('');
-      return;
-    }
-
-    const actualizadas = [...listas, nombre];
-    setListas(actualizadas);
-    setListaElegida(nombre);
-    setNombrando(false);
-    setNombreNuevo('');
-
-    try {
-      const propias = actualizadas.filter((n) => !LISTAS_DE_FABRICA.includes(n));
-      await Almacen.setItem(LLAVE_LISTAS, JSON.stringify(propias));
-    } catch {
-      // Que no se guarde el nombre no debe tumbar la captura.
-    }
-  };
 
   const deMuestra = () =>
     Aviso.alert(
@@ -410,35 +363,6 @@ export default function RequisicionesScreen() {
         </View>
       </Modal>
 
-      {/* ---------- Bautizar una lista ---------- */}
-      <Modal visible={nombrando} transparent animationType="fade" onRequestClose={() => setNombrando(false)}>
-        <Pressable style={estilos.fondo} onPress={() => setNombrando(false)}>
-          <Pressable style={estilos.cuadrito}>
-            <Text style={estilos.hojaTitulo}>Nueva lista</Text>
-            <Text style={estilos.hojaSub}>
-              Queda guardada en este teléfono y aparece la próxima vez.
-            </Text>
-
-            <TextInput
-              style={estilos.campo}
-              placeholder="Ej. Plomería, Pintura, Herrería"
-              placeholderTextColor="#94A3B8"
-              value={nombreNuevo}
-              onChangeText={setNombreNuevo}
-              autoFocus
-            />
-
-            <TouchableOpacity style={estilos.accion} onPress={guardarLista}>
-              <Text style={estilos.accionTexto}>Agregar</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity style={estilos.cerrar} onPress={() => setNombrando(false)}>
-              <Text style={estilos.cerrarTexto}>Cancelar</Text>
-            </TouchableOpacity>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
       {/* ---------- La lista nueva ---------- */}
       <Modal visible={nueva} animationType="slide" transparent onRequestClose={() => setNueva(false)}>
         <View style={estilos.fondo}>
@@ -448,23 +372,16 @@ export default function RequisicionesScreen() {
               <Text style={estilos.hojaTitulo}>Nueva lista semanal</Text>
 
               <Text style={estilos.etiqueta}>Lista</Text>
-              <View style={estilos.chips}>
-                {listas.map((n) => (
-                  <TouchableOpacity
-                    key={n}
-                    style={[estilos.chip, listaElegida === n && estilos.chipActivo]}
-                    onPress={() => setListaElegida(n)}
-                  >
-                    <Text style={[estilos.chipTexto, listaElegida === n && estilos.chipTextoActivo]}>{n}</Text>
-                  </TouchableOpacity>
-                ))}
-
-                {/* La que falte se agrega aquí y queda para la próxima. */}
-                <TouchableOpacity style={estilos.chipOtra} onPress={() => setNombrando(true)}>
-                  <Feather name="plus" size={13} color="#2563EB" />
-                  <Text style={estilos.chipOtraTexto}>Otra</Text>
-                </TouchableOpacity>
-              </View>
+              {/* El mismo desplegable de bitácora y documentos: adentro trae
+                  su «Agregar», que se vuelve un campo ahí mismo. */}
+              <SelectorCategoria
+                valor={listaElegida}
+                alCambiar={setListaElegida}
+                modulo="requisiciones"
+                categoriasBase={LISTAS_DE_FABRICA}
+                projectId={activeProject?.id}
+                sinConexion={isOffline}
+              />
 
               <Text style={estilos.etiqueta}>Semana</Text>
               <View style={estilos.campoFijo}>
@@ -671,33 +588,6 @@ const estilos = StyleSheet.create({
     paddingHorizontal: 14,
   },
   campoFijoTexto: { fontSize: 14, color: '#475569' },
-
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
-  chip: {
-    paddingVertical: 7,
-    paddingHorizontal: 13,
-    borderRadius: 20,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  chipActivo: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
-  chipTexto: { fontSize: 12.5, fontWeight: '700', color: '#475569' },
-  chipTextoActivo: { color: '#FFF' },
-
-  chipOtra: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 7,
-    paddingHorizontal: 12,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: '#93C5FD',
-  },
-  chipOtraTexto: { fontSize: 12.5, fontWeight: '700', color: '#2563EB' },
-  cuadrito: { backgroundColor: '#FFF', borderRadius: 20, padding: 20 },
 
   agregarRenglon: {
     flexDirection: 'row',
