@@ -132,6 +132,28 @@ const MUESTRA: Lista[] = [
   },
 ];
 
+/* Lo que ya se ha pedido en la obra, para sugerirlo al escribir.
+ *
+ * Aqui sale de los datos de muestra; en el modulo de verdad saldria de los
+ * renglones de esa obra. Es lo que evita volver a teclear "Registro
+ * telefonico de 56 x 56 x 13 cm, en lamina calibre 16 USG" cada semana, que
+ * es el trabajo que de verdad cuesta en el telefono. */
+const CATALOGO = (() => {
+  const vistos = new Map<string, { descripcion: string; unidad: string }>();
+  for (const l of MUESTRA) {
+    for (const r of l.renglones) {
+      const llave = r.descripcion.toLowerCase();
+      if (!vistos.has(llave)) vistos.set(llave, { descripcion: r.descripcion, unidad: r.unidad });
+    }
+  }
+  return [...vistos.values()];
+})();
+
+/* Sin acentos y en minusculas: quien escribe "electrico" con prisa tiene que
+ * encontrar "eléctrico". */
+const plano = (s: string) =>
+  s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
 const FILTROS = [
   { clave: 'todas', etiqueta: 'Todas' },
   { clave: 'cotizar', etiqueta: 'Por cotizar' },
@@ -155,6 +177,64 @@ export default function RequisicionesScreen() {
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
   const [entrega, setEntrega] = useState('');
   const [observaciones, setObservaciones] = useState('');
+
+  /* Los renglones de la lista que se está armando. Viven aquí y se van al
+   * cerrar: esta pantalla todavía no sube nada. */
+  const [renglones, setRenglones] = useState<Renglon[]>([]);
+  const [agregando, setAgregando] = useState(false);
+  const [desc, setDesc] = useState('');
+  const [cant, setCant] = useState('');
+  const [uni, setUni] = useState('pza');
+
+  /* Se sugiere mientras escribe, y solo lo que no esté ya en la lista: ofrecer
+   * algo que ya agregó es ruido. */
+  const sugerencias =
+    desc.trim().length < 2
+      ? []
+      : CATALOGO.filter(
+          (c) =>
+            plano(c.descripcion).includes(plano(desc.trim())) &&
+            !renglones.some((r) => r.descripcion === c.descripcion)
+        ).slice(0, 4);
+
+  const limpiarRenglon = () => {
+    setDesc('');
+    setCant('');
+    setUni('pza');
+    setAgregando(false);
+  };
+
+  const agregarRenglon = () => {
+    const descripcion = desc.trim();
+    const cantidad = Number(cant);
+    if (!descripcion || !Number.isFinite(cantidad) || cantidad <= 0) {
+      Aviso.alert('Falta algo', 'Escribe qué material es y cuánto se necesita.');
+      return;
+    }
+    setRenglones((previos) => [...previos, { descripcion, cantidad, unidad: uni.trim() || 'pza' }]);
+    limpiarRenglon();
+  };
+
+  /* Trae los renglones de la última lista de ese mismo tipo. No pisa lo que
+   * ya se escribió: solo agrega lo que falta. */
+  const copiarSemanaPasada = () => {
+    const anterior = MUESTRA.find((l) => l.lista === listaElegida);
+    if (!anterior) {
+      Aviso.alert('Sin antecedente', `No hay una lista anterior de ${listaElegida} en esta obra.`);
+      return;
+    }
+    const nuevos = anterior.renglones.filter(
+      (r) => !renglones.some((y) => y.descripcion === r.descripcion)
+    );
+    if (nuevos.length === 0) {
+      Aviso.alert('Ya están', 'Todos los renglones de esa semana ya están en la lista.');
+      return;
+    }
+    setRenglones((previos) => [
+      ...previos,
+      ...nuevos.map((r) => ({ descripcion: r.descripcion, cantidad: r.cantidad, unidad: r.unidad })),
+    ]);
+  };
 
   const deMuestra = () =>
     Aviso.alert(
@@ -403,23 +483,101 @@ export default function RequisicionesScreen() {
                 <Text style={estilos.campoFijoTexto}>Se guarda solo, con tu nombre</Text>
               </View>
 
-              <Text style={estilos.etiqueta}>Renglones</Text>
-              <TouchableOpacity style={estilos.agregarRenglon} onPress={deMuestra}>
-                <Feather name="plus" size={15} color="#2563EB" />
-                <Text style={estilos.agregarRenglonTexto}>Agregar renglón</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={estilos.agregarRenglon}
-                onPress={() =>
-                  Aviso.alert(
-                    'Copiar la semana pasada',
-                    `Traería los renglones de la última lista de ${listaElegida} de esta obra, con sus descripciones y unidades, para solo ajustar cantidades. Todavía no lo hace.`
-                  )
-                }
-              >
+              <Text style={estilos.etiqueta}>
+                Renglones{renglones.length > 0 ? ` (${renglones.length})` : ''}
+              </Text>
+
+              {renglones.map((r, i) => (
+                <View key={r.descripcion + i} style={estilos.renglonNuevo}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={estilos.renglonNuevoTexto}>{r.descripcion}</Text>
+                    <Text style={estilos.renglonNuevoCantidad}>
+                      {r.cantidad} {r.unidad}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => setRenglones((previos) => previos.filter((_, n) => n !== i))}
+                    style={estilos.quitarRenglon}
+                    accessibilityLabel={`Quitar ${r.descripcion}`}
+                  >
+                    <Feather name="trash-2" size={15} color="#EF4444" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+
+              {agregando ? (
+                <View style={estilos.cajaRenglon}>
+                  <TextInput
+                    style={estilos.campo}
+                    placeholder="Qué material, con medidas"
+                    placeholderTextColor="#94A3B8"
+                    value={desc}
+                    onChangeText={setDesc}
+                    autoFocus
+                    multiline
+                  />
+
+                  {/* Lo ya pedido en la obra. Al elegir uno se llena también la
+                      unidad, que es donde más se equivoca uno con prisa. */}
+                  {sugerencias.map((s) => (
+                    <TouchableOpacity
+                      key={s.descripcion}
+                      style={estilos.sugerencia}
+                      onPress={() => {
+                        setDesc(s.descripcion);
+                        setUni(s.unidad);
+                      }}
+                    >
+                      <Feather name="corner-down-left" size={13} color="#2563EB" />
+                      <Text style={estilos.sugerenciaTexto} numberOfLines={2}>
+                        {s.descripcion}
+                      </Text>
+                      <Text style={estilos.sugerenciaUnidad}>{s.unidad}</Text>
+                    </TouchableOpacity>
+                  ))}
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                    <TextInput
+                      style={[estilos.campo, { flex: 1 }]}
+                      placeholder="Cantidad"
+                      placeholderTextColor="#94A3B8"
+                      keyboardType="numeric"
+                      value={cant}
+                      onChangeText={setCant}
+                    />
+                    <TextInput
+                      style={[estilos.campo, { width: 90 }]}
+                      placeholder="pza"
+                      placeholderTextColor="#94A3B8"
+                      value={uni}
+                      onChangeText={setUni}
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                    <TouchableOpacity style={[estilos.accionChica, { flex: 1 }]} onPress={agregarRenglon}>
+                      <Text style={estilos.accionChicaTexto}>Agregar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={estilos.cancelarChico} onPress={limpiarRenglon}>
+                      <Text style={estilos.cancelarChicoTexto}>Cancelar</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity style={estilos.agregarRenglon} onPress={() => setAgregando(true)}>
+                  <Feather name="plus" size={15} color="#2563EB" />
+                  <Text style={estilos.agregarRenglonTexto}>Agregar renglón</Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity style={estilos.agregarRenglon} onPress={copiarSemanaPasada}>
                 <Feather name="copy" size={15} color="#2563EB" />
-                <Text style={estilos.agregarRenglonTexto}>Copiar la de la semana pasada</Text>
+                <Text style={estilos.agregarRenglonTexto}>Traer los de la semana pasada</Text>
               </TouchableOpacity>
+              <Text style={estilos.pista}>
+                Trae los renglones de la última lista de {listaElegida}. Revisa las cantidades
+                antes de mandarla: lo que ya está en bodega no hay que volver a pedirlo.
+              </Text>
 
               <Text style={estilos.etiqueta}>Observaciones</Text>
               <TextInput
@@ -436,7 +594,14 @@ export default function RequisicionesScreen() {
                 <Text style={estilos.accionTexto}>Generar PDF y compartir</Text>
               </TouchableOpacity>
 
-              <TouchableOpacity style={estilos.cerrar} onPress={() => setNueva(false)}>
+              <TouchableOpacity
+                style={estilos.cerrar}
+                onPress={() => {
+                  setNueva(false);
+                  setRenglones([]);
+                  limpiarRenglon();
+                }}
+              >
                 <Text style={estilos.cerrarTexto}>Cerrar</Text>
               </TouchableOpacity>
             </ScrollView>
@@ -588,6 +753,55 @@ const estilos = StyleSheet.create({
     paddingHorizontal: 14,
   },
   campoFijoTexto: { fontSize: 14, color: '#475569' },
+
+  renglonNuevo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 7,
+  },
+  renglonNuevoTexto: { fontSize: 13.5, color: '#1E293B', lineHeight: 18 },
+  renglonNuevoCantidad: { fontSize: 12, fontWeight: '700', color: '#2563EB', marginTop: 2 },
+  quitarRenglon: { padding: 6 },
+
+  cajaRenglon: {
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    backgroundColor: '#F8FAFF',
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 8,
+  },
+  sugerencia: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#FFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginTop: 6,
+  },
+  sugerenciaTexto: { flex: 1, fontSize: 12.5, color: '#334155', lineHeight: 16 },
+  sugerenciaUnidad: { fontSize: 11, fontWeight: '700', color: '#64748B' },
+
+  accionChica: {
+    backgroundColor: '#2563EB',
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  accionChicaTexto: { color: '#FFF', fontSize: 13, fontWeight: 'bold' },
+  cancelarChico: { paddingVertical: 11, paddingHorizontal: 16, alignItems: 'center' },
+  cancelarChicoTexto: { color: '#64748B', fontSize: 13, fontWeight: '600' },
+
+  pista: { fontSize: 11.5, color: '#64748B', lineHeight: 16, marginTop: 2 },
 
   agregarRenglon: {
     flexDirection: 'row',
