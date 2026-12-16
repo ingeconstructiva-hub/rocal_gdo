@@ -11,6 +11,7 @@
 
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { leerComoBase64 } from './archivos';
 import { altoDelPie, dibujarMembrete, dibujarPieMembrete } from './membretePdf.web';
 import type { Reporte } from './reporte';
 
@@ -26,7 +27,100 @@ const aRgb = (css?: string): [number, number, number] => {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 };
 
-export function crearPdfReporte(r: Reporte): Blob {
+/** Mide el trazo para encajarlo sin deformarlo. Una firma estirada no es firma. */
+function medir(dataUrl: string): Promise<{ ancho: number; alto: number }> {
+  return new Promise((resolver) => {
+    const img = new Image();
+    img.onload = () => resolver({ ancho: img.naturalWidth, alto: img.naturalHeight });
+    img.onerror = () => resolver({ ancho: 1, alto: 1 });
+    img.src = dataUrl;
+  });
+}
+
+/* El pie firmado, al final de la tabla.
+ *
+ * Aquí hay que bajar la imagen y convertirla: jsPDF no sabe traer una
+ * dirección de internet, solo entiende el contenido ya en la mano. La vista
+ * previa en HTML sí carga la dirección sola, y por eso esto solo pasa aquí.
+ */
+async function dibujarFirma(doc: jsPDF, r: Reporte, margen: number): Promise<void> {
+  const f = r.firma;
+  if (!f) return;
+
+  const anchoHoja = doc.internal.pageSize.getWidth();
+  const altoHoja = doc.internal.pageSize.getHeight();
+  const anchoCaja = 60;
+  const x = anchoHoja - margen - anchoCaja;
+
+  // Lo que ocupa el bloque entero: trazo, raya, nombre, rol, fecha y folio.
+  const alturaBloque = 40;
+
+  let y = ((doc as any).lastAutoTable?.finalY ?? margen) + 10;
+
+  /* Si lo que queda de hoja no alcanza, el bloque se va completo a una hoja
+   * nueva. Un nombre en una página y su trazo en la anterior no autoriza
+   * nada, y es justo lo que pasa si se deja que se parta. */
+  if (y + alturaBloque > altoHoja - margen - altoDelPie(r.empresa)) {
+    doc.addPage();
+    dibujarPieMembrete(doc, r.empresa, margen);
+    y = margen + 10;
+  }
+
+  if (f.url) {
+    try {
+      const base64 = await leerComoBase64(f.url);
+      const dataUrl = `data:image/png;base64,${base64}`;
+      const { ancho, alto } = await medir(dataUrl);
+      const escala = Math.min(anchoCaja / ancho, 18 / alto);
+      doc.addImage(
+        dataUrl,
+        'PNG',
+        x + (anchoCaja - ancho * escala) / 2,
+        y + (18 - alto * escala),
+        ancho * escala,
+        alto * escala
+      );
+    } catch {
+      /* Si el trazo no se pudo bajar, el documento sale con el nombre, la
+       * fecha y el folio, que es lo que de verdad identifica la aprobación.
+       * Mejor eso que no poder generar el papel. */
+    }
+  }
+
+  y += 19;
+  doc.setDrawColor(...PIZARRA);
+  doc.setLineWidth(0.3);
+  doc.line(x, y, x + anchoCaja, y);
+
+  const centro = x + anchoCaja / 2;
+  y += 4;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PIZARRA);
+  doc.text(f.nombre.toUpperCase(), centro, y, { align: 'center' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(...GRIS);
+
+  if (f.rol) {
+    y += 3.5;
+    doc.text(f.rol, centro, y, { align: 'center' });
+  }
+
+  y += 3.5;
+  doc.text(`${f.concepto || 'Autorizó'} el ${f.fecha}`, centro, y, { align: 'center' });
+
+  if (f.token) {
+    y += 4;
+    doc.setFontSize(6);
+    doc.setTextColor(148, 163, 184);
+    doc.text(`FOLIO: ${f.token}`, centro, y, { align: 'center' });
+  }
+}
+
+export async function crearPdfReporte(r: Reporte): Promise<Blob> {
   const doc = new jsPDF({
     unit: 'mm',
     format: 'a4',
@@ -154,6 +248,8 @@ export function crearPdfReporte(r: Reporte): Blob {
     // Sin esto, una tabla larga corta el ultimo renglon a la mitad entre hojas.
     rowPageBreak: 'avoid',
   });
+
+  await dibujarFirma(doc, r, margen);
 
   return doc.output('blob');
 }

@@ -35,6 +35,25 @@ export type GrupoDeReporte = {
   subtotal?: (string | number)[];
 };
 
+/* Quién autorizó el documento, para estamparlo al pie.
+ *
+ * El nombre y el rol vienen congelados de la base, no del perfil de quien
+ * imprime: el papel tiene que decir quién firmó ese día aunque hoy esa persona
+ * ya no trabaje aquí.
+ */
+export type FirmaDeReporte = {
+  /** El trazo. Ya firmada: el bucket es privado y una url pelona no carga. */
+  url?: string | null;
+  nombre: string;
+  rol?: string | null;
+  /** Ya formateada por la pantalla; aquí no se interpreta. */
+  fecha: string;
+  /** Folio de auditoría, para poder referirse a esta firma en papel. */
+  token?: string | null;
+  /** "Autorizó", "Recibió de conformidad". */
+  concepto?: string;
+};
+
 export type Reporte = {
   /** Siempre la constructora. Encabeza la hoja. */
   titulo: string;
@@ -56,6 +75,9 @@ export type Reporte = {
    * con los datos: la misma obra factura por ROCAL o por JD segun de quien
    * sea el contrato. Sin empresa sale la hoja pelona de antes. */
   empresa?: ClaveEmpresa | null;
+  /* Sin firma el documento sale igual que siempre: es un pie opcional y los
+   * otros reportes no se enteran. */
+  firma?: FirmaDeReporte | null;
 };
 
 const AZUL = '#2563eb';
@@ -115,6 +137,23 @@ export const reporteAHtml = (r: Reporte): string => {
         .join('')
     : r.filas.map((f) => comoFila(f)).join('');
 
+  /* El pie firmado. La imagen va con 'object-fit: contain' porque el trazo
+   * llega recortado y con proporción propia: estirarlo lo deforma, y una firma
+   * deformada es justo lo que un papel firmado no puede permitirse. */
+  const firma = r.firma
+    ? `
+      <div class="firma">
+        <div class="firma-caja">
+          ${r.firma.url ? `<img src="${r.firma.url}" class="firma-trazo" />` : ''}
+          <div class="firma-raya"></div>
+          <div class="firma-nombre">${escapar(r.firma.nombre)}</div>
+          ${r.firma.rol ? `<div class="firma-rol">${escapar(r.firma.rol)}</div>` : ''}
+          <div class="firma-rol">${escapar(r.firma.concepto || 'Autorizó')} el ${escapar(r.firma.fecha)}</div>
+          ${r.firma.token ? `<div class="firma-folio">FOLIO: ${escapar(r.firma.token)}</div>` : ''}
+        </div>
+      </div>`
+    : '';
+
   const totales = r.totales
     ? `<tr class="totales">${r.totales
         .map((celda, i) => `<td${alineacion(i)}>${escapar(celda)}</td>`)
@@ -144,6 +183,15 @@ export const reporteAHtml = (r: Reporte): string => {
            importe, y sin esto el navegador los junta en un solo renglon apretado. */
         .grupo { background: #e0e7ff; color: #1e3a8a; font-weight: bold; font-size: 10px; white-space: pre; }
         .subtotal { background: #f8fafc; font-weight: bold; color: #475569; }
+        /* El bloque de firma no se parte entre dos hojas: una firma con el
+           nombre en otra página no vale nada. */
+        .firma { margin-top: 30px; page-break-inside: avoid; text-align: right; }
+        .firma-caja { display: inline-block; width: 240px; text-align: center; }
+        .firma-trazo { height: 70px; max-width: 100%; object-fit: contain; }
+        .firma-raya { border-top: 1px solid #0f172a; margin-top: 2px; }
+        .firma-nombre { font-size: 11px; font-weight: bold; margin-top: 4px; text-transform: uppercase; }
+        .firma-rol { font-size: 9px; color: #64748B; }
+        .firma-folio { font-size: 8px; color: #94a3b8; margin-top: 4px; letter-spacing: 0.5px; }
         ${membreteCss(r.empresa)}
       </style>
     </head>
@@ -163,6 +211,7 @@ export const reporteAHtml = (r: Reporte): string => {
         <thead><tr>${encabezados}</tr></thead>
         <tbody>${filas}${totales}</tbody>
       </table>
+      ${firma}
       ${membreteAbajo(r.empresa)}
     </body>
     </html>

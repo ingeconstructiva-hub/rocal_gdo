@@ -11,19 +11,24 @@
  * Las cotizaciones viven en 'requisicion_cotizaciones': correr también
  * sql/requisicion_cotizaciones.sql, o la pantalla abre pero cotizar truena.
  *
+ * La firma de aprobación necesita sql/requisicion_aprobacion.sql. Ese archivo
+ * trae además el guardián que de verdad traba el envío: esconder el botón no
+ * impide que alguien escriba estado='camino' desde la consola del navegador.
+ *
  * Lo que todavía no hace: registrar la compra como gasto de la obra. El
  * letrero de arriba lo dice en vez de fingir.
  *
  * Levantar y editar listas sí funciona sin señal, por la bandeja de salida.
- * Cotizar no: es trabajo de oficina, con el proveedor al teléfono, y el botón
- * no aparece sin internet.
+ * Cotizar y aprobar no: son trabajo de oficina, con el proveedor al teléfono,
+ * y los botones no aparecen sin internet.
  */
 
 import { Feather } from '@expo/vector-icons';
 import * as Crypto from 'expo-crypto';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Modal,
   Pressable,
   ScrollView,
@@ -33,6 +38,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Firma, FirmaRef } from '../components/Firma';
 import { SelectorCategoria } from '../components/SelectorCategoria';
 import { SelectorFecha } from '../components/SelectorFecha';
 import { pedirEmpresa } from '../components/SelectorEmpresa';
@@ -45,7 +51,9 @@ import { mensajeDeError } from '../lib/errores';
 import { exportarReporte } from '../lib/exportar';
 import { regresar } from '../lib/navegar';
 import { inicioDeSemana, rangoSemana } from '../lib/nomina';
+import { subirArchivo } from '../lib/subidas';
 import { supabase } from '../lib/supabase';
+import { firmarCampos } from '../lib/urlsFirmadas';
 
 /* "2026-12-18" se lee como medianoche UTC y en México se corre al día
  * anterior, así que la fecha se arma a mano para que diga el día que dice. */
@@ -71,17 +79,41 @@ const comoFechaHora = (iso: string) => {
   });
 };
 
+/* La de la firma lleva año: comoFechaHora lo omite porque en pantalla se está
+ * viendo la semana en curso, pero un papel firmado se guarda años y "14 de
+ * enero" sin año no sirve para nada. */
+const comoFechaFirma = (iso: string) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('es-MX', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+};
+
 /* Los estados por los que pasa una lista. El color es el mismo criterio que
  * en el resto de la app: ámbar lo que espera a alguien, verde lo cerrado. */
 const ESTADOS = {
   cotizar: { etiqueta: 'Por cotizar', color: '#B45309', fondo: '#FEF3C7' },
   cotizada: { etiqueta: 'Cotizada', color: '#1D4ED8', fondo: '#DBEAFE' },
+  aprobada: { etiqueta: 'Aprobada', color: '#1D4ED8', fondo: '#DBEAFE' },
   camino: { etiqueta: 'En camino', color: '#1D4ED8', fondo: '#DBEAFE' },
   medias: { etiqueta: 'A medias', color: '#B45309', fondo: '#FEF3C7' },
   cerrada: { etiqueta: 'Cerrada', color: '#047857', fondo: '#D1FAE5' },
 } as const;
 
 type Estado = keyof typeof ESTADOS;
+
+/* Quién puede firmar la aprobación: todo el que esté arriba del residente.
+ *
+ * El residente levanta la lista; autorizarla es de gerencia. Si mañana se
+ * quiere que SOLO el administrador firme, se quita 'oficina' de aquí y de
+ * sql/requisicion_aprobacion.sql, que es donde está el candado de verdad.
+ * Los dos lados tienen que decir lo mismo. */
+const ROLES_QUE_APRUEBAN = ['admin', 'oficina'];
 
 type Renglon = {
   /** El de la base. Vacío en los renglones que todavía no se guardan. */
@@ -108,6 +140,24 @@ type Lista = {
   pendiente?: boolean;
   renglones: Renglon[];
   cotizaciones?: Cotizacion[];
+  /** Vacío mientras nadie la haya autorizado. */
+  aprobacion?: Aprobacion;
+};
+
+/* La firma de quien autorizó la compra.
+ *
+ * El nombre y el rol vienen congelados de la base y no del perfil de quien
+ * mira la pantalla: si esa persona cambia de puesto o se va, el papel tiene
+ * que seguir diciendo quién autorizó ese día. */
+type Aprobacion = {
+  nombre: string;
+  rol: string;
+  /** Tal como la guardó la base, en ISO. */
+  fecha: string;
+  /** Folio de auditoría, para referirse a esta aprobación en papel. */
+  token: string;
+  /** Ya firmada: el bucket es privado y una dirección pelona no carga. */
+  firmaUrl: string | null;
 };
 
 /* Lo que cotizó un proveedor para esta lista. Una por proveedor: nadie pide
@@ -247,6 +297,12 @@ export default function RequisicionesScreen() {
   const [cotizados, setCotizados] = useState('');
   const [notasCotiza, setNotasCotiza] = useState('');
 
+  /* La lista que se está autorizando, y el recuadro donde se firma. El trazo
+   * no se guarda en estado: la librería lo entrega por onOK al tocar el botón
+   * de firmar, y de ahí se va derecho a subir. */
+  const [aprobando, setAprobando] = useState<Lista | null>(null);
+  const firmaRef = useRef<FirmaRef>(null);
+
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
   const [entrega, setEntrega] = useState<Date | null>(null);
@@ -342,6 +398,11 @@ export default function RequisicionesScreen() {
       // pantalla se queda vacía como si la obra no tuviera requisiciones.
       if (error) throw error;
 
+      /* El trazo vive en un bucket privado: hay que firmar su dirección o la
+       * imagen sale rota, en la pantalla y en el PDF. Se firman todas de un
+       * jalón, no una por lista. */
+      const conFirmas = await firmarCampos(caratulas || [], ['firma_url']);
+
       const ids = (caratulas || []).map((c: any) => c.id);
       let porLista: Record<string, Renglon[]> = {};
 
@@ -397,7 +458,7 @@ export default function RequisicionesScreen() {
         /* Las que ya subieron también están en la base: se quedan las de la
          * bandeja sólo mientras sigan ahí, y el sincronizador las borra. */
         ...pendientes.filter((p) => !(caratulas || []).some((c: any) => c.id === p.id)),
-        ...(caratulas || []).map((c: any) => ({
+        ...conFirmas.map((c: any) => ({
           id: c.id,
           lista: c.lista,
           semana: c.semana,
@@ -409,6 +470,17 @@ export default function RequisicionesScreen() {
           estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
           renglones: porLista[c.id] || [],
           cotizaciones: porCotizacion[c.id] || [],
+          /* La fecha es la bandera: si no hay fecha, no está aprobada. Es el
+           * mismo criterio que usa el guardián de la base. */
+          aprobacion: c.fecha_aprobacion
+            ? {
+                nombre: c.aprobada_nombre || 'Sin nombre',
+                rol: c.aprobada_rol || '',
+                fecha: c.fecha_aprobacion,
+                token: c.token_firma || '',
+                firmaUrl: c.firma_url || null,
+              }
+            : undefined,
         })),
       ]);
     } catch (e: any) {
@@ -508,11 +580,23 @@ export default function RequisicionesScreen() {
   };
 
   const esOficina = profile?.role === 'admin' || profile?.role === 'oficina';
+  const puedeAprobar = ROLES_QUE_APRUEBAN.includes(profile?.role || '');
 
   /* Oficina avisa que el material ya va en camino. Es lo que hoy se dice por
    * WhatsApp y nadie vuelve a encontrar: aquí queda en la lista, y el
    * residente lo ve sin preguntar. */
-  const marcarEnCamino = (l: Lista) =>
+  const marcarEnCamino = (l: Lista) => {
+    /* Sin firma no sale material. El aviso se da aquí para explicar por qué,
+     * pero quien de verdad lo impide es el guardián de la base: si esto
+     * fallara, el update de abajo truena igual. */
+    if (!l.aprobacion) {
+      Aviso.alert(
+        'Falta la aprobación',
+        'Esta requisición no está autorizada. Primero tiene que firmarla quien aprueba.'
+      );
+      return;
+    }
+
     Aviso.alert(
       'Marcar como enviada',
       `Se avisa que el material de ${l.lista} ya va en camino a la obra.`,
@@ -536,6 +620,7 @@ export default function RequisicionesScreen() {
         },
       ]
     );
+  };
 
   /* Se abre con lo que falta ya escrito: casi siempre llega todo lo que se
    * debe, y así es un toque en vez de teclear renglón por renglón. */
@@ -717,6 +802,77 @@ export default function RequisicionesScreen() {
         },
       },
     ]);
+
+  const abrirAprobar = (l: Lista) => {
+    setAbierta(null);
+    setAprobando(l);
+  };
+
+  /* Guarda la aprobación firmada.
+   *
+   * La llama el recuadro de firma por onOK, con el trazo ya recortado. El
+   * orden importa: primero sube el trazo y sólo si eso salió bien escribe la
+   * aprobación. Al revés quedaría una requisición autorizada con la firma
+   * rota, que es peor que una sin autorizar.
+   */
+  const guardarAprobacion = async (trazo: string) => {
+    if (!aprobando) return;
+
+    if (!trazo || trazo.length < 100) {
+      Aviso.alert('Falta la firma', 'Firma en el recuadro antes de autorizar.');
+      return;
+    }
+
+    setGuardando(true);
+    try {
+      const firmaUrl = await subirArchivo(trazo, 'identificaciones', {
+        carpeta: 'firmas',
+        prefijo: `aprobacion_${aprobando.id}`,
+        extension: 'png',
+        contentType: 'image/png',
+      });
+
+      /* El folio lleva la hora y un pedazo al azar: dos aprobaciones del mismo
+       * segundo tendrían el mismo folio y dejarían de servir para distinguir
+       * una de otra. Es el mismo formato que el de la responsiva. */
+      const token = `RQ-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+      /* El estado solo avanza desde antes de la compra. Una lista vieja que
+       * ya iba en camino o llegó a medias existe en la base sin aprobación;
+       * firmarla ahora no puede regresarla a "Aprobada" y borrar que el
+       * material ya se movió. */
+      const avanza = aprobando.estado === 'cotizar' || aprobando.estado === 'cotizada';
+
+      const { error } = await supabase
+        .from('requisiciones')
+        .update({
+          ...(avanza ? { estado: 'aprobada' as Estado } : {}),
+          /* El nombre y el rol se congelan aquí: de la base salen tal cual se
+           * guardaron, aunque esa persona cambie de puesto después. El id de
+           * quien firma no se manda, lo pone el guardián con la sesión: si lo
+           * mandara la pantalla, bastaría con cambiarlo para firmar en nombre
+           * de otro. */
+          aprobada_nombre: profile?.name || profile?.full_name || 'Sin nombre',
+          aprobada_rol: profile?.displayRole || '',
+          firma_url: firmaUrl,
+          token_firma: token,
+          fecha_aprobacion: new Date().toISOString(),
+        })
+        .eq('id', aprobando.id);
+
+      // Supabase no lanza el error, lo devuelve: sin esto la pantalla diría
+      // que quedó autorizada y en la base no habría nada.
+      if (error) throw error;
+
+      setAprobando(null);
+      await cargar();
+      Aviso.alert('Autorizada', `${aprobando.lista} queda aprobada. Ya se puede mandar.`);
+    } catch (e: any) {
+      Aviso.alert('No se pudo autorizar', mensajeDeError(e, 'guardar la aprobación'));
+    } finally {
+      setGuardando(false);
+    }
+  };
 
   /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
    * haber material en camino colgando de esos renglones: cambiarlos ahí
@@ -964,6 +1120,19 @@ export default function RequisicionesScreen() {
           columnasNumericas: [2],
           filas: l.renglones.map((r, i) => [i + 1, r.descripcion, r.cantidad, r.unidad]),
           empresa,
+          /* Sin aprobación el papel sale sin pie firmado, y eso está bien:
+           * una requisición por autorizar es justo la que se imprime para
+           * llevarla a firmar. */
+          firma: l.aprobacion
+            ? {
+                url: l.aprobacion.firmaUrl,
+                nombre: l.aprobacion.nombre,
+                rol: l.aprobacion.rol,
+                fecha: comoFechaFirma(l.aprobacion.fecha),
+                token: l.aprobacion.token,
+                concepto: 'Autorizó',
+              }
+            : null,
         },
         `Requisicion_${l.lista.replace(/[^\w]+/g, '_')}.pdf`
       );
@@ -980,7 +1149,8 @@ export default function RequisicionesScreen() {
   }, [listasObra]);
 
   const visibles = listasObra.filter((l) => {
-    if (filtro === 'por_enviar' && !['cotizar', 'cotizada'].includes(l.estado)) return false;
+    if (filtro === 'por_enviar' && !['cotizar', 'cotizada', 'aprobada'].includes(l.estado))
+      return false;
     if (filtro === 'enviadas' && !['camino', 'medias'].includes(l.estado)) return false;
     if (filtro === 'cerrada' && l.estado !== 'cerrada') return false;
 
@@ -1367,6 +1537,64 @@ export default function RequisicionesScreen() {
                     </>
                   ) : null}
 
+                  {/* La aprobación firmada, cuando ya existe. Se enseña a
+                      todos, no solo a quien puede firmar: lo que el residente
+                      necesita saber es si ya está autorizada y quién lo hizo. */}
+                  {abierta.aprobacion ? (
+                    <View style={estilos.aprobacion}>
+                      <View style={estilos.aprobacionFila}>
+                        <Feather name="check-circle" size={15} color="#047857" />
+                        <Text style={estilos.aprobacionTitulo}>Autorizada</Text>
+                      </View>
+                      {abierta.aprobacion.firmaUrl ? (
+                        <Image
+                          source={{ uri: abierta.aprobacion.firmaUrl }}
+                          style={estilos.aprobacionTrazo}
+                          resizeMode="contain"
+                        />
+                      ) : null}
+                      <Text style={estilos.aprobacionNombre}>{abierta.aprobacion.nombre}</Text>
+                      {abierta.aprobacion.rol ? (
+                        <Text style={estilos.aprobacionDato}>{abierta.aprobacion.rol}</Text>
+                      ) : null}
+                      <Text style={estilos.aprobacionDato}>
+                        {comoFechaFirma(abierta.aprobacion.fecha)}
+                      </Text>
+                      {abierta.aprobacion.token ? (
+                        <Text style={estilos.aprobacionFolio}>
+                          FOLIO: {abierta.aprobacion.token}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {/* Aprobar es de quien está arriba del residente, y necesita
+                      señal: se firma en escritorio, no en la obra. Una lista
+                      sin subir todavía no existe en la base, así que tampoco
+                      se puede autorizar. */}
+                  {puedeAprobar &&
+                  !abierta.aprobacion &&
+                  !abierta.pendiente &&
+                  !isOffline &&
+                  abierta.estado !== 'cerrada' ? (
+                    <TouchableOpacity
+                      style={estilos.accion}
+                      onPress={() => abrirAprobar(abierta)}
+                    >
+                      <Feather name="edit-3" size={15} color="#FFF" />
+                      <Text style={estilos.accionTexto}>Aprobar y firmar</Text>
+                    </TouchableOpacity>
+                  ) : null}
+
+                  {/* Al residente se le dice por qué no puede mandarla, en vez
+                      de dejarlo tocando un botón que no está. */}
+                  {!puedeAprobar && !abierta.aprobacion && !abierta.pendiente ? (
+                    <Text style={estilos.pista}>
+                      Falta que la autorice quien aprueba. Sin esa firma no se puede mandar el
+                      material.
+                    </Text>
+                  ) : null}
+
                   {/* Cotizar es de oficina y necesita señal: se hace en
                       escritorio con el proveedor al teléfono. */}
                   {esOficina &&
@@ -1402,7 +1630,11 @@ export default function RequisicionesScreen() {
                   {/* Oficina avisa que ya va en camino; en obra se registra
                       lo que llegó. Son los dos movimientos que hoy se dicen
                       por WhatsApp y se pierden. */}
-                  {esOficina && !abierta.pendiente && abierta.estado !== 'camino' && abierta.estado !== 'cerrada' ? (
+                  {esOficina &&
+                  !abierta.pendiente &&
+                  !!abierta.aprobacion &&
+                  abierta.estado !== 'camino' &&
+                  abierta.estado !== 'cerrada' ? (
                     <TouchableOpacity
                       style={[estilos.accion, estilos.accionHueca]}
                       onPress={() => marcarEnCamino(abierta)}
@@ -1524,7 +1756,7 @@ export default function RequisicionesScreen() {
                     {cotizando.lista} · semana del {cotizando.semana}
                   </Text>
 
-                  <Text style={estilos.rotulo}>PROVEEDOR</Text>
+                  <Text style={estilos.etiqueta}>Proveedor</Text>
                   <TextInput
                     style={estilos.campo}
                     value={proveedor}
@@ -1534,7 +1766,7 @@ export default function RequisicionesScreen() {
                     autoCapitalize="words"
                   />
 
-                  <Text style={estilos.rotulo}>TOTAL COTIZADO</Text>
+                  <Text style={estilos.etiqueta}>Total cotizado</Text>
                   <TextInput
                     style={estilos.campo}
                     value={totalCotiza}
@@ -1544,8 +1776,8 @@ export default function RequisicionesScreen() {
                     keyboardType="decimal-pad"
                   />
 
-                  <Text style={estilos.rotulo}>
-                    RENGLONES QUE COTIZÓ (DE {cotizando.renglones.length})
+                  <Text style={estilos.etiqueta}>
+                    Renglones que cotizó (de {cotizando.renglones.length})
                   </Text>
                   <TextInput
                     style={estilos.campo}
@@ -1554,7 +1786,7 @@ export default function RequisicionesScreen() {
                     keyboardType="number-pad"
                   />
 
-                  <Text style={estilos.rotulo}>NOTAS</Text>
+                  <Text style={estilos.etiqueta}>Notas</Text>
                   <TextInput
                     style={[estilos.campo, { height: 70, textAlignVertical: 'top' }]}
                     value={notasCotiza}
@@ -1590,6 +1822,95 @@ export default function RequisicionesScreen() {
                 </>
               ) : null}
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ---------- Aprobar y firmar ----------
+           Sin ScrollView: el recuadro de firma vive de arrastrar el dedo, y
+           dentro de una lista que se desliza la firma sale a pedazos porque
+           el scroll se queda con el gesto. Por eso el resumen de arriba es
+           corto, para que todo quepa sin tener que deslizar. */}
+      <Modal
+        visible={!!aprobando}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setAprobando(null)}
+      >
+        <View style={estilos.fondo}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setAprobando(null)} />
+          <View style={estilos.hoja}>
+            {aprobando ? (
+              <>
+                <Text style={estilos.hojaTitulo}>Aprobar la requisición</Text>
+                <Text style={estilos.hojaSub}>
+                  {aprobando.lista} · semana del {aprobando.semana}
+                </Text>
+
+                {/* Lo que se está autorizando, en una línea. Quien firma tiene
+                    que ver el importe sin salirse de aquí: firmar a ciegas es
+                    exactamente lo que este paso viene a evitar. */}
+                {(() => {
+                  const elegida = aprobando.cotizaciones?.find((c) => c.elegida);
+                  return (
+                    <View style={estilos.aprobarResumen}>
+                      <Text style={estilos.aprobarImporte}>
+                        {elegida ? comoPesos(elegida.total) : 'Sin importe'}
+                      </Text>
+                      <Text style={estilos.aprobarDetalle}>
+                        {elegida
+                          ? `${elegida.proveedor} · ${aprobando.renglones.length} renglones`
+                          : `${aprobando.renglones.length} renglones, sin cotización elegida`}
+                      </Text>
+                    </View>
+                  );
+                })()}
+
+                <Text style={estilos.etiqueta}>Firma de quien autoriza</Text>
+                <View style={estilos.firmaCaja}>
+                  <Firma
+                    ref={firmaRef}
+                    onOK={guardarAprobacion}
+                    descriptionText="Firma de quien autoriza"
+                    webStyle={`.m-signature-pad--footer { display: none; } body,html { width: 100%; height: 100%; }`}
+                    autoClear={false}
+                    trimWhitespace
+                  />
+                </View>
+
+                <Text style={estilos.pista}>
+                  Firma como {profile?.name || 'ti'} · {profile?.displayRole || 'tu rol'}. Una vez
+                  firmada no se puede cambiar.
+                </Text>
+
+                {guardando ? (
+                  <ActivityIndicator color="#2563EB" style={{ marginVertical: 14 }} />
+                ) : (
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca, { flex: 1 }]}
+                      onPress={() => firmaRef.current?.clearSignature()}
+                    >
+                      <Feather name="rotate-ccw" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>Borrar</Text>
+                    </TouchableOpacity>
+                    {/* El trazo no está aquí: readSignature se lo pide al
+                        recuadro y éste lo entrega por onOK. */}
+                    <TouchableOpacity
+                      style={[estilos.accion, { flex: 1 }]}
+                      onPress={() => firmaRef.current?.readSignature()}
+                    >
+                      <Feather name="check" size={15} color="#FFF" />
+                      <Text style={estilos.accionTexto}>Autorizar</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                <TouchableOpacity style={estilos.cerrar} onPress={() => setAprobando(null)}>
+                  <Text style={estilos.cerrarTexto}>Cancelar</Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
           </View>
         </View>
       </Modal>
@@ -1935,6 +2256,57 @@ const estilos = StyleSheet.create({
   cotizaNotas: { fontSize: 12, color: '#64748B', marginTop: 4, fontStyle: 'italic' },
   cotizaTotal: { fontSize: 14, fontWeight: '800', color: '#0F172A' },
   cotizaSello: { fontSize: 10, fontWeight: '800', color: '#047857', marginTop: 2, letterSpacing: 0.5 },
+
+  /* La aprobación ya firmada. Verde como lo cerrado: una vez firmada no se
+   * vuelve a tocar, es lo único de esta pantalla que de verdad es definitivo. */
+  aprobacion: {
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+    backgroundColor: '#F0FDF4',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 10,
+    alignItems: 'center',
+  },
+  aprobacionFila: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 },
+  aprobacionTitulo: { fontSize: 12, fontWeight: '800', color: '#047857', letterSpacing: 0.5 },
+  /* El trazo llega recortado y con su propia proporción: va con 'contain'
+   * porque estirarlo deforma la firma de una persona. */
+  aprobacionTrazo: { width: '70%', height: 54 },
+  aprobacionNombre: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#0F172A',
+    marginTop: 4,
+    borderTopWidth: 1,
+    borderTopColor: '#0F172A',
+    paddingTop: 4,
+    paddingHorizontal: 18,
+  },
+  aprobacionDato: { fontSize: 11.5, color: '#64748B' },
+  aprobacionFolio: { fontSize: 10, color: '#94A3B8', marginTop: 4, letterSpacing: 0.5 },
+
+  /* Lo que se está autorizando, arriba del recuadro de firma. */
+  aprobarResumen: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+    alignItems: 'center',
+  },
+  aprobarImporte: { fontSize: 20, fontWeight: '800', color: '#0F172A' },
+  aprobarDetalle: { fontSize: 12, color: '#64748B', marginTop: 2, textAlign: 'center' },
+  /* Alto fijo: el recuadro de firma mide el espacio que le dan, y con alto
+   * automático se queda en cero y no se puede firmar nada. */
+  firmaCaja: {
+    height: 180,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 12,
+    backgroundColor: '#FFF',
+    overflow: 'hidden',
+    marginBottom: 8,
+  },
 
   accion: {
     flexDirection: 'row',
