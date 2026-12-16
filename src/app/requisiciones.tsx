@@ -8,9 +8,15 @@
  * 'requisicion_renglones'. Correr sql/requisiciones.sql antes de repartir
  * esta versión; sin las tablas, levantar una lista truena.
  *
- * Lo que todavía no hace: cotizar, registrar la compra y recibir en obra.
- * Esos botones avisan en vez de fingir. Tampoco tiene bandeja de salida: sin
- * señal no deja guardar, y lo dice.
+ * Las cotizaciones viven en 'requisicion_cotizaciones': correr también
+ * sql/requisicion_cotizaciones.sql, o la pantalla abre pero cotizar truena.
+ *
+ * Lo que todavía no hace: registrar la compra como gasto de la obra. El
+ * letrero de arriba lo dice en vez de fingir.
+ *
+ * Levantar y editar listas sí funciona sin señal, por la bandeja de salida.
+ * Cotizar no: es trabajo de oficina, con el proveedor al teléfono, y el botón
+ * no aparece sin internet.
  */
 
 import { Feather } from '@expo/vector-icons';
@@ -101,8 +107,25 @@ type Lista = {
   /** Se levantó sin señal y sigue esperando en la bandeja de salida. */
   pendiente?: boolean;
   renglones: Renglon[];
-  cotizaciones?: { proveedor: string; renglones: string; total: string; mejor?: boolean }[];
+  cotizaciones?: Cotizacion[];
 };
+
+/* Lo que cotizó un proveedor para esta lista. Una por proveedor: nadie pide
+ * precio de un solo renglón. */
+type Cotizacion = {
+  id: string;
+  proveedor: string;
+  total: number;
+  /** Cuántos renglones alcanzó a cotizar. Sirve para cachar al que salió
+   *  barato porque cotizó 9 de 12. */
+  cotizados?: number | null;
+  elegida: boolean;
+  notas?: string;
+};
+
+/* Mismo formato de pesos que caja chica, destajos y nómina. */
+const comoPesos = (n: number) =>
+  '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /* Datos de muestra. Salen de la requisición de Ferretería del 7 al 12 de
  * diciembre, para que se reconozca el papel que ya usan. */
@@ -215,6 +238,14 @@ export default function RequisicionesScreen() {
    * teclea como texto para poder dejarlo vacío mientras se cuenta. */
   const [recibiendo, setRecibiendo] = useState<Lista | null>(null);
   const [llegaron, setLlegaron] = useState<Record<number, string>>({});
+
+  /* La captura de cotizaciones. Es de oficina y necesita señal: cotizar se
+   * hace en escritorio con el proveedor al teléfono, no en la obra. */
+  const [cotizando, setCotizando] = useState<Lista | null>(null);
+  const [proveedor, setProveedor] = useState('');
+  const [totalCotiza, setTotalCotiza] = useState('');
+  const [cotizados, setCotizados] = useState('');
+  const [notasCotiza, setNotasCotiza] = useState('');
 
   // Campos del formulario nuevo. Viven aquí y se van al cerrar: no se suben.
   const [listaElegida, setListaElegida] = useState(LISTAS_DE_FABRICA[0]);
@@ -336,6 +367,32 @@ export default function RequisicionesScreen() {
         }
       }
 
+      /* Las cotizaciones de todas las listas de un jalón, igual que los
+       * renglones: una consulta por pantalla y no una por lista. */
+      const porCotizacion: Record<string, Cotizacion[]> = {};
+      if (ids.length > 0) {
+        const { data: cotizacionesBd, error: errorCotizaciones } = await supabase
+          .from('requisicion_cotizaciones')
+          .select('*')
+          .in('requisicion_id', ids)
+          .eq('is_active', true)
+          .order('created_at');
+
+        if (errorCotizaciones) throw errorCotizaciones;
+
+        for (const c of cotizacionesBd || []) {
+          porCotizacion[c.requisicion_id] = porCotizacion[c.requisicion_id] || [];
+          porCotizacion[c.requisicion_id].push({
+            id: c.id,
+            proveedor: c.proveedor,
+            total: Number(c.total),
+            cotizados: c.renglones_cotizados,
+            elegida: !!c.elegida,
+            notas: c.notas || '',
+          });
+        }
+      }
+
       setListasObra([
         /* Las que ya subieron también están en la base: se quedan las de la
          * bandeja sólo mientras sigan ahí, y el sincronizador las borra. */
@@ -351,6 +408,7 @@ export default function RequisicionesScreen() {
           recepcion: c.fecha_recepcion || '',
           estado: (c.estado in ESTADOS ? c.estado : 'cotizar') as Estado,
           renglones: porLista[c.id] || [],
+          cotizaciones: porCotizacion[c.id] || [],
         })),
       ]);
     } catch (e: any) {
@@ -541,6 +599,124 @@ export default function RequisicionesScreen() {
       setGuardando(false);
     }
   };
+
+  /* ---------- Cotizaciones ---------- */
+
+  const abrirCotizar = (l: Lista) => {
+    setProveedor('');
+    setTotalCotiza('');
+    setCotizados(String(l.renglones.length));
+    setNotasCotiza('');
+    setAbierta(null);
+    setCotizando(l);
+  };
+
+  const guardarCotizacion = async () => {
+    if (!cotizando) return;
+
+    const nombre = proveedor.trim();
+    const monto = Number(totalCotiza.replace(/[^0-9.]/g, ''));
+    if (!nombre) {
+      Aviso.alert('Falta el proveedor', 'Escribe de quién es la cotización.');
+      return;
+    }
+    if (!Number.isFinite(monto) || monto <= 0) {
+      Aviso.alert('Falta el total', 'Escribe cuánto cotizó, en pesos.');
+      return;
+    }
+
+    setGuardando(true);
+    try {
+      const cuantos = Number(cotizados);
+      const { error } = await supabase.from('requisicion_cotizaciones').insert([
+        {
+          requisicion_id: cotizando.id,
+          proveedor: nombre,
+          total: monto,
+          renglones_cotizados:
+            Number.isFinite(cuantos) && cuantos > 0 ? Math.round(cuantos) : null,
+          notas: notasCotiza.trim() || null,
+          created_by: profile?.id ?? null,
+        },
+      ]);
+      if (error) throw error;
+
+      /* La primera cotización mueve la lista sola: tener precio ES estar
+       * cotizada, y pedirle a alguien que además lo marque es pedirle que
+       * repita lo que acaba de decir. */
+      if (cotizando.estado === 'cotizar') {
+        const { error: errorEstado } = await supabase
+          .from('requisiciones')
+          .update({ estado: 'cotizada' })
+          .eq('id', cotizando.id);
+        if (errorEstado) throw errorEstado;
+      }
+
+      setCotizando(null);
+      await cargar();
+    } catch (e: any) {
+      Aviso.alert('No se pudo guardar', mensajeDeError(e, 'guardar la cotización'));
+    } finally {
+      setGuardando(false);
+    }
+  };
+
+  /* Elegir es un cambio de opinión frecuente, así que no pregunta nada: se
+   * toca otra y listo. La base cuida que solo quede una viva. */
+  const elegirCotizacion = async (l: Lista, c: Cotizacion) => {
+    try {
+      const { error: errorQuitar } = await supabase
+        .from('requisicion_cotizaciones')
+        .update({ elegida: false })
+        .eq('requisicion_id', l.id)
+        .eq('elegida', true);
+      if (errorQuitar) throw errorQuitar;
+
+      if (!c.elegida) {
+        const { error } = await supabase
+          .from('requisicion_cotizaciones')
+          .update({ elegida: true })
+          .eq('id', c.id);
+        if (error) throw error;
+      }
+
+      await cargar();
+      setAbierta((previa) =>
+        previa && previa.id === l.id
+          ? {
+              ...previa,
+              cotizaciones: (previa.cotizaciones || []).map((x) => ({
+                ...x,
+                elegida: !c.elegida && x.id === c.id,
+              })),
+            }
+          : previa
+      );
+    } catch (e: any) {
+      Aviso.alert('No se pudo', mensajeDeError(e, 'elegir la cotización'));
+    }
+  };
+
+  const borrarCotizacion = (l: Lista, c: Cotizacion) =>
+    Aviso.alert('Quitar la cotización', `Se quita la de ${c.proveedor}. ¿Seguro?`, [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Quitar',
+        style: 'destructive',
+        onPress: async () => {
+          const { error } = await supabase
+            .from('requisicion_cotizaciones')
+            .update({ is_active: false })
+            .eq('id', c.id);
+          if (error) {
+            Aviso.alert('No se pudo', mensajeDeError(error, 'quitar la cotización'));
+            return;
+          }
+          setAbierta(null);
+          await cargar();
+        },
+      },
+    ]);
 
   /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
    * haber material en camino colgando de esos renglones: cambiarlos ahí
@@ -900,11 +1076,11 @@ export default function RequisicionesScreen() {
       </View>
 
       {/* Lo que falta, dicho desde el principio: nadie tiene que descubrir a
-          media semana que la cotización no se guarda en ningún lado. */}
+          media semana que algo no se guarda en ningún lado. */}
       <View style={estilos.letrero}>
         <Feather name="info" size={14} color="#B45309" />
         <Text style={estilos.letreroTexto}>
-          Cotizar y registrar la compra todavía no se guardan.
+          La compra todavía no se registra como gasto de la obra.
         </Text>
       </View>
 
@@ -998,11 +1174,19 @@ export default function RequisicionesScreen() {
                   <Text style={estilos.datoTexto}>{l.renglones.length} renglones</Text>
                 </View>
 
+                {/* Si ya se eligió, en la tarjeta vale más el monto que el
+                  * conteo: es lo que se pregunta de un vistazo. */}
                 {l.cotizaciones?.length ? (
                   <View style={estilos.dato}>
                     <Feather name="tag" size={12} color="#64748B" />
                     <Text style={estilos.datoTexto}>
-                      {l.cotizaciones.length} cotización{l.cotizaciones.length > 1 ? 'es' : ''}
+                      {(() => {
+                        const elegida = l.cotizaciones.find((c) => c.elegida);
+                        if (elegida) return comoPesos(elegida.total);
+                        return `${l.cotizaciones.length} cotización${
+                          l.cotizaciones.length > 1 ? 'es' : ''
+                        }`;
+                      })()}
                     </Text>
                   </View>
                 ) : null}
@@ -1137,19 +1321,67 @@ export default function RequisicionesScreen() {
                   {abierta.cotizaciones?.length ? (
                     <>
                       <Text style={estilos.seccion}>Cotizaciones</Text>
-                      {abierta.cotizaciones.map((c, i) => (
-                        <View key={i} style={[estilos.cotiza, c.mejor && estilos.cotizaMejor]}>
-                          <View style={{ flex: 1 }}>
-                            <Text style={estilos.cotizaProveedor}>{c.proveedor}</Text>
-                            <Text style={estilos.cotizaRenglones}>{c.renglones} renglones</Text>
-                          </View>
-                          <View style={{ alignItems: 'flex-end' }}>
-                            <Text style={estilos.cotizaTotal}>{c.total}</Text>
-                            {c.mejor ? <Text style={estilos.cotizaSello}>ELEGIDA</Text> : null}
-                          </View>
-                        </View>
-                      ))}
+                      {abierta.cotizaciones.map((c) => {
+                        /* Incompleta: cotizó menos renglones de los que tiene
+                         * la lista. Es la razón más común de que una salga
+                         * "más barata", y hay que verla antes de elegir. */
+                        const incompleta =
+                          typeof c.cotizados === 'number' &&
+                          c.cotizados > 0 &&
+                          c.cotizados < abierta.renglones.length;
+                        return (
+                          <TouchableOpacity
+                            key={c.id}
+                            style={[estilos.cotiza, c.elegida && estilos.cotizaMejor]}
+                            onPress={() => esOficina && elegirCotizacion(abierta, c)}
+                            onLongPress={() => esOficina && borrarCotizacion(abierta, c)}
+                            disabled={!esOficina}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={estilos.cotizaProveedor}>{c.proveedor}</Text>
+                              <Text
+                                style={[estilos.cotizaRenglones, incompleta && estilos.cotizaFalta]}
+                              >
+                                {typeof c.cotizados === 'number' && c.cotizados > 0
+                                  ? `${c.cotizados} de ${abierta.renglones.length} renglones`
+                                  : `${abierta.renglones.length} renglones`}
+                              </Text>
+                              {c.notas ? (
+                                <Text style={estilos.cotizaNotas}>{c.notas}</Text>
+                              ) : null}
+                            </View>
+                            <View style={{ alignItems: 'flex-end' }}>
+                              <Text style={estilos.cotizaTotal}>{comoPesos(c.total)}</Text>
+                              {c.elegida ? (
+                                <Text style={estilos.cotizaSello}>ELEGIDA</Text>
+                              ) : null}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                      {esOficina ? (
+                        <Text style={estilos.pista}>
+                          Toca una para elegirla. Déjala apretada para quitarla.
+                        </Text>
+                      ) : null}
                     </>
+                  ) : null}
+
+                  {/* Cotizar es de oficina y necesita señal: se hace en
+                      escritorio con el proveedor al teléfono. */}
+                  {esOficina &&
+                  !abierta.pendiente &&
+                  !isOffline &&
+                  abierta.estado !== 'cerrada' ? (
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca]}
+                      onPress={() => abrirCotizar(abierta)}
+                    >
+                      <Feather name="tag" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>
+                        {abierta.cotizaciones?.length ? 'Agregar otra cotización' : 'Cotizar'}
+                      </Text>
+                    </TouchableOpacity>
                   ) : null}
 
                   {sePuedeEditar(abierta) ? (
@@ -1265,6 +1497,94 @@ export default function RequisicionesScreen() {
                   </TouchableOpacity>
 
                   <TouchableOpacity style={estilos.cerrar} onPress={() => setRecibiendo(null)}>
+                    <Text style={estilos.cerrarTexto}>Cancelar</Text>
+                  </TouchableOpacity>
+                </>
+              ) : null}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ---------- Capturar una cotización ---------- */}
+      <Modal
+        visible={!!cotizando}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setCotizando(null)}
+      >
+        <View style={estilos.fondo}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setCotizando(null)} />
+          <View style={estilos.hoja}>
+            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+              {cotizando ? (
+                <>
+                  <Text style={estilos.hojaTitulo}>Cotización</Text>
+                  <Text style={estilos.hojaSub}>
+                    {cotizando.lista} · semana del {cotizando.semana}
+                  </Text>
+
+                  <Text style={estilos.rotulo}>PROVEEDOR</Text>
+                  <TextInput
+                    style={estilos.campo}
+                    value={proveedor}
+                    onChangeText={setProveedor}
+                    placeholder="Materiales del Centro"
+                    placeholderTextColor="#94A3B8"
+                    autoCapitalize="words"
+                  />
+
+                  <Text style={estilos.rotulo}>TOTAL COTIZADO</Text>
+                  <TextInput
+                    style={estilos.campo}
+                    value={totalCotiza}
+                    onChangeText={setTotalCotiza}
+                    placeholder="0.00"
+                    placeholderTextColor="#94A3B8"
+                    keyboardType="decimal-pad"
+                  />
+
+                  <Text style={estilos.rotulo}>
+                    RENGLONES QUE COTIZÓ (DE {cotizando.renglones.length})
+                  </Text>
+                  <TextInput
+                    style={estilos.campo}
+                    value={cotizados}
+                    onChangeText={setCotizados}
+                    keyboardType="number-pad"
+                  />
+
+                  <Text style={estilos.rotulo}>NOTAS</Text>
+                  <TextInput
+                    style={[estilos.campo, { height: 70, textAlignVertical: 'top' }]}
+                    value={notasCotiza}
+                    onChangeText={setNotasCotiza}
+                    placeholder="Entrega el martes, no maneja varilla del 3…"
+                    placeholderTextColor="#94A3B8"
+                    multiline
+                  />
+
+                  <Text style={estilos.pista}>
+                    Viene lleno con todos los renglones. Si el proveedor no cotizó alguno,
+                    baja el número: es lo que explica que una salga más barata.
+                  </Text>
+
+                  <TouchableOpacity
+                    style={[estilos.accion, guardando && { opacity: 0.6 }]}
+                    onPress={guardarCotizacion}
+                    disabled={guardando}
+                  >
+                    {guardando ? (
+                      <ActivityIndicator color="#FFF" />
+                    ) : (
+                      <>
+                        <Feather name="check" size={15} color="#FFF" />
+                        <Text style={estilos.accionTexto}>Guardar cotización</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+
+                  <TouchableOpacity style={estilos.cerrar} onPress={() => setCotizando(null)}>
                     <Text style={estilos.cerrarTexto}>Cancelar</Text>
                   </TouchableOpacity>
                 </>
@@ -1610,6 +1930,9 @@ const estilos = StyleSheet.create({
   cotizaMejor: { borderColor: '#A7F3D0', backgroundColor: '#F0FDF4' },
   cotizaProveedor: { fontSize: 14, fontWeight: '700', color: '#0F172A' },
   cotizaRenglones: { fontSize: 12, color: '#64748B', marginTop: 2 },
+  /* Ámbar, el mismo de "espera algo": cotizó de menos y por eso parece barata. */
+  cotizaFalta: { color: '#B45309', fontWeight: '700' },
+  cotizaNotas: { fontSize: 12, color: '#64748B', marginTop: 4, fontStyle: 'italic' },
   cotizaTotal: { fontSize: 14, fontWeight: '800', color: '#0F172A' },
   cotizaSello: { fontSize: 10, fontWeight: '800', color: '#047857', marginTop: 2, letterSpacing: 0.5 },
 
