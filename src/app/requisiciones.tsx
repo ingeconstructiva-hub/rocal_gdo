@@ -11,16 +11,22 @@
  * Las cotizaciones viven en 'requisicion_cotizaciones': correr también
  * sql/requisicion_cotizaciones.sql, o la pantalla abre pero cotizar truena.
  *
- * La firma de aprobación necesita sql/requisicion_aprobacion.sql. Ese archivo
- * trae además el guardián que de verdad traba el envío: esconder el botón no
- * impide que alguien escriba estado='camino' desde la consola del navegador.
+ * La firma de aprobación necesita sql/requisicion_aprobacion.sql, y la compra
+ * sql/requisicion_compra.sql. Ese segundo archivo trae el guardián que de
+ * verdad traba las dos cosas: esconder un botón no impide que alguien escriba
+ * estado='camino' desde la consola del navegador.
  *
- * Lo que todavía no hace: registrar la compra como gasto de la obra. El
- * letrero de arriba lo dice en vez de fingir.
+ * El flujo completo: el residente pide, oficina cotiza, los gerentes firman,
+ * y HASTA ENTONCES oficina compra y manda. La firma va antes de la compra, no
+ * después: así controla el dinero en vez de enterarse de él.
+ *
+ * El dinero no se guarda aquí. La compra se escribe en 'gastos_generales',
+ * que es donde vive el dinero de la obra, y aquí sólo queda 'gasto_id', el
+ * hilo que lo señala. Cada peso se escribe en un solo módulo.
  *
  * Levantar y editar listas sí funciona sin señal, por la bandeja de salida.
- * Cotizar y aprobar no: son trabajo de oficina, con el proveedor al teléfono,
- * y los botones no aparecen sin internet.
+ * Cotizar, aprobar y comprar no: son trabajo de oficina, con el proveedor al
+ * teléfono, y los botones no aparecen sin internet.
  */
 
 import { Feather } from '@expo/vector-icons';
@@ -100,6 +106,7 @@ const ESTADOS = {
   cotizar: { etiqueta: 'Por cotizar', color: '#B45309', fondo: '#FEF3C7' },
   cotizada: { etiqueta: 'Cotizada', color: '#1D4ED8', fondo: '#DBEAFE' },
   aprobada: { etiqueta: 'Aprobada', color: '#1D4ED8', fondo: '#DBEAFE' },
+  comprada: { etiqueta: 'Comprada', color: '#1D4ED8', fondo: '#DBEAFE' },
   camino: { etiqueta: 'En camino', color: '#1D4ED8', fondo: '#DBEAFE' },
   medias: { etiqueta: 'A medias', color: '#B45309', fondo: '#FEF3C7' },
   cerrada: { etiqueta: 'Cerrada', color: '#047857', fondo: '#D1FAE5' },
@@ -142,6 +149,19 @@ type Lista = {
   cotizaciones?: Cotizacion[];
   /** Vacío mientras nadie la haya autorizado. */
   aprobacion?: Aprobacion;
+  /** Vacío mientras no se haya registrado la compra. */
+  compra?: Compra;
+};
+
+/* El hilo que une la requisición con su gasto.
+ *
+ * El importe NO vive aquí: vive en el gasto, en Gastos Generales. Guardarlo
+ * también en la requisición sería el mismo peso escrito dos veces, y dos
+ * copias se contradicen en cuanto alguien corrija una. */
+type Compra = {
+  gastoId: string;
+  /** Tal como la guardó la base, en ISO. */
+  fecha: string;
 };
 
 /* La firma de quien autorizó la compra.
@@ -480,6 +500,9 @@ export default function RequisicionesScreen() {
                 token: c.token_firma || '',
                 firmaUrl: c.firma_url || null,
               }
+            : undefined,
+          compra: c.gasto_id
+            ? { gastoId: c.gasto_id, fecha: c.fecha_compra || '' }
             : undefined,
         })),
       ]);
@@ -874,6 +897,122 @@ export default function RequisicionesScreen() {
     }
   };
 
+  /* Registra la compra: aquí es donde la requisición se vuelve dinero.
+   *
+   * El gasto se escribe en Gastos Generales, que es donde vive el dinero de
+   * la obra, y aquí sólo queda el hilo que lo señala. El peso se escribe una
+   * sola vez: si esto lo guardara también en la requisición, el mismo gasto
+   * aparecería en dos módulos y el estado de cuenta lo contaría doble.
+   *
+   * No se compra sin firma, y no lo cuida esta pantalla: lo cuida el guardián
+   * de sql/requisicion_compra.sql.
+   */
+  const registrarCompra = (l: Lista) => {
+    if (!l.aprobacion) {
+      Aviso.alert(
+        'Falta la aprobación',
+        'No se puede comprar sin la firma de quien autoriza. Primero hay que aprobarla.'
+      );
+      return;
+    }
+
+    /* El importe sale de la cotización elegida y de ningún otro lado. Sin una
+     * elegida no hay cifra que registrar, y una cifra tecleada aparte sería
+     * un monto que no coincide con ninguna cotización. */
+    const elegida = l.cotizaciones?.find((c) => c.elegida);
+    if (!elegida) {
+      Aviso.alert(
+        'Falta elegir la cotización',
+        'El importe de la compra sale de la cotización elegida. Toca una para elegirla.'
+      );
+      return;
+    }
+
+    Aviso.alert(
+      'Registrar la compra',
+      `Se registra un gasto de ${comoPesos(elegida.total)} a ${elegida.proveedor} en Gastos Generales, como material y ya pagado. Si no se pagó de contado, el gasto se corrige ahí.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Registrar',
+          onPress: async () => {
+            setGuardando(true);
+            let gastoId: string | null = null;
+            try {
+              /* El gasto primero: si esto falla no se tocó nada y la
+               * requisición sigue como estaba. */
+              const { data: gasto, error: errorGasto } = await supabase
+                .from('gastos_generales')
+                .insert([
+                  {
+                    project_id: activeProject?.id,
+                    concepto: `Requisición ${l.lista} · semana del ${l.semana}`,
+                    monto: elegida.total,
+                    categoria: 'material',
+                    estado_pago: 'pagado',
+                    monto_pagado: elegida.total,
+                    /* Un renglón por el total: el desglose ya está en la
+                     * requisición, y repetirlo aquí sería escribirlo dos
+                     * veces en dos lugares que se pueden contradecir. */
+                    cantidad: 1,
+                    precio_unitario: elegida.total,
+                    proveedor: elegida.proveedor,
+                    is_active: true,
+                    fecha: new Date().toISOString(),
+                  },
+                ])
+                .select('id')
+                .single();
+
+              if (errorGasto) throw errorGasto;
+              gastoId = gasto?.id ?? null;
+              if (!gastoId) throw new Error('El gasto se guardó sin devolver su id.');
+
+              const { error: errorLista } = await supabase
+                .from('requisiciones')
+                .update({
+                  /* Igual que al aprobar: el sello sólo avanza desde antes de
+                   * la compra. Una lista que ya iba en camino no regresa a
+                   * "Comprada" por registrarle el gasto tarde. */
+                  ...(l.estado === 'cotizar' ||
+                  l.estado === 'cotizada' ||
+                  l.estado === 'aprobada'
+                    ? { estado: 'comprada' as Estado }
+                    : {}),
+                  gasto_id: gastoId,
+                  fecha_compra: new Date().toISOString(),
+                })
+                .eq('id', l.id);
+
+              if (errorLista) throw errorLista;
+
+              gastoId = null; // ya quedó enlazado: no hay que deshacerlo
+              setAbierta(null);
+              await cargar();
+              Aviso.alert(
+                'Compra registrada',
+                `${comoPesos(elegida.total)} quedaron como gasto de material de la obra.`
+              );
+            } catch (e: any) {
+              /* Si el gasto entró pero la requisición no lo pudo enlazar,
+               * queda un peso contado sin dueño. Se retira. Es el caso que
+               * más caro sale: nadie lo vería hasta cuadrar el mes. */
+              if (gastoId) {
+                await supabase
+                  .from('gastos_generales')
+                  .update({ is_active: false })
+                  .eq('id', gastoId);
+              }
+              Aviso.alert('No se pudo registrar', mensajeDeError(e, 'registrar la compra'));
+            } finally {
+              setGuardando(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
   /* Solo se deja editar antes de cotizar. Después ya hay precios y puede
    * haber material en camino colgando de esos renglones: cambiarlos ahí
    * dejaría la cotización hablando de otra lista. */
@@ -1149,7 +1288,10 @@ export default function RequisicionesScreen() {
   }, [listasObra]);
 
   const visibles = listasObra.filter((l) => {
-    if (filtro === 'por_enviar' && !['cotizar', 'cotizada', 'aprobada'].includes(l.estado))
+    if (
+      filtro === 'por_enviar' &&
+      !['cotizar', 'cotizada', 'aprobada', 'comprada'].includes(l.estado)
+    )
       return false;
     if (filtro === 'enviadas' && !['camino', 'medias'].includes(l.estado)) return false;
     if (filtro === 'cerrada' && l.estado !== 'cerrada') return false;
@@ -1245,14 +1387,9 @@ export default function RequisicionesScreen() {
         </View>
       </View>
 
-      {/* Lo que falta, dicho desde el principio: nadie tiene que descubrir a
-          media semana que algo no se guarda en ningún lado. */}
-      <View style={estilos.letrero}>
-        <Feather name="info" size={14} color="#B45309" />
-        <Text style={estilos.letreroTexto}>
-          La compra todavía no se registra como gasto de la obra.
-        </Text>
-      </View>
+      {/* Aquí vivía el aviso de que la compra no se guardaba en ningún lado.
+          Ya se guarda, así que el aviso se fue: un letrero que dice algo que
+          dejó de ser cierto enseña a no leer los letreros. */}
 
       {/* Dicho con todas sus letras: sin el rótulo, una fila de botones
           redondos arriba de una lista parece una barra de pestañas. */}
@@ -1584,6 +1721,34 @@ export default function RequisicionesScreen() {
                       <Feather name="edit-3" size={15} color="#FFF" />
                       <Text style={estilos.accionTexto}>Aprobar y firmar</Text>
                     </TouchableOpacity>
+                  ) : null}
+
+                  {/* Comprar es el paso donde la lista se vuelve dinero, y
+                      sólo aparece ya firmada: la firma va antes de la compra,
+                      no después. */}
+                  {esOficina &&
+                  !!abierta.aprobacion &&
+                  !abierta.compra &&
+                  !abierta.pendiente &&
+                  !isOffline &&
+                  abierta.estado !== 'cerrada' ? (
+                    <TouchableOpacity
+                      style={[estilos.accion, estilos.accionHueca]}
+                      onPress={() => registrarCompra(abierta)}
+                    >
+                      <Feather name="shopping-cart" size={15} color="#2563EB" />
+                      <Text style={[estilos.accionTexto, { color: '#2563EB' }]}>
+                        Registrar la compra
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+
+                  {abierta.compra ? (
+                    <Text style={estilos.pista}>
+                      Compra registrada en Gastos Generales
+                      {abierta.compra.fecha ? ` el ${comoFechaFirma(abierta.compra.fecha)}` : ''}.
+                      El importe se corrige ahí, no aquí.
+                    </Text>
                   ) : null}
 
                   {/* Al residente se le dice por qué no puede mandarla, en vez
@@ -2071,19 +2236,6 @@ const estilos = StyleSheet.create({
   rotulo: { color: 'rgba(255,255,255,0.8)', fontSize: 13, fontWeight: '700', letterSpacing: 1 },
   titulo: { color: '#FFF', fontSize: 21, fontWeight: 'bold' },
   obra: { color: 'rgba(255,255,255,0.8)', fontSize: 12, marginTop: 4, fontWeight: '600' },
-
-  letrero: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    backgroundColor: '#FEF3C7',
-    marginHorizontal: 16,
-    marginTop: 14,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-  },
-  letreroTexto: { color: '#92400E', fontSize: 12, fontWeight: '600', flex: 1 },
 
   /* Botones de dedo, no de mouse: se usan en obra, de pie y con guantes. */
   rotuloFiltros: {
